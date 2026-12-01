@@ -1,0 +1,495 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>数据源管理 · adb-link</title>
+<link rel="icon" href="data:,">
+<style>/*@@STYLES@@*/</style>
+</head>
+<body>
+<div class="app-shell">
+  <header class="app-header">
+    <div class="title-group">
+      <h1>数据源管理</h1>
+      <p class="meta">管理操作仅在本 App 内执行，工具与凭据不会进入模型上下文。</p>
+    </div>
+    <div class="header-actions">
+      <button type="button" class="btn btn--sm" id="refresh">刷新</button>
+    </div>
+  </header>
+  <main>
+    <div id="banner"></div>
+
+    <section class="section" aria-labelledby="ds-heading">
+      <div class="section-head">
+        <h2 id="ds-heading">数据源</h2>
+        <span class="meta" id="ds-count"></span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table" id="ds-table">
+          <thead>
+            <tr>
+              <th>名称</th>
+              <th>类型</th>
+              <th>连接</th>
+              <th>描述</th>
+              <th>凭据</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="ds-body"></tbody>
+        </table>
+      </div>
+      <p class="empty hidden" id="ds-empty">暂无数据源。使用下方表单添加。</p>
+
+      <form class="admin-form" id="ds-form" novalidate>
+        <fieldset>
+          <legend>添加数据源</legend>
+          <div class="form-grid">
+            <div class="field">
+              <label for="ds-name">名称</label>
+              <input class="input" id="ds-name" name="name" required autocomplete="off" spellcheck="false" placeholder="my_db">
+            </div>
+            <div class="field">
+              <label for="ds-type">类型</label>
+              <select class="input" id="ds-type" name="type">
+                <option value="mysql">MySQL</option>
+                <option value="postgresql">PostgreSQL</option>
+                <option value="sqlite">SQLite</option>
+                <option value="clickhouse">ClickHouse</option>
+                <option value="mssql">MSSQL</option>
+                <option value="elasticsearch">Elasticsearch</option>
+                <option value="hive">Hive</option>
+                <option value="gaussdb">GaussDB</option>
+                <option value="redis">Redis</option>
+                <option value="mongodb">MongoDB</option>
+                <option value="milvus">Milvus</option>
+                <option value="oracle">Oracle</option>
+                <option value="tidb">TiDB</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ds-host">主机</label>
+              <input class="input" id="ds-host" name="host" autocomplete="off" spellcheck="false" placeholder="127.0.0.1">
+            </div>
+            <div class="field">
+              <label for="ds-port">端口</label>
+              <input class="input" id="ds-port" name="port" type="number" min="1" max="65535" inputmode="numeric" placeholder="3306">
+            </div>
+            <div class="field">
+              <label for="ds-user">用户名</label>
+              <input class="input" id="ds-user" name="username" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="field">
+              <label for="ds-pass">密码</label>
+              <input class="input" id="ds-pass" name="password" type="password" autocomplete="new-password" spellcheck="false">
+              <span class="help">提交后立即清空，列表仅显示是否已配置。</span>
+            </div>
+            <div class="field">
+              <label for="ds-db">默认数据库</label>
+              <input class="input" id="ds-db" name="default_database" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="field">
+              <label for="ds-path">文件路径 <span class="muted">(SQLite)</span></label>
+              <input class="input" id="ds-path" name="path" autocomplete="off" spellcheck="false" placeholder="/data/app.db">
+            </div>
+            <div class="field field--wide">
+              <label for="ds-desc">描述</label>
+              <input class="input" id="ds-desc" name="description" autocomplete="off">
+            </div>
+            <div class="field field--wide">
+              <label for="ds-options">额外选项 (JSON)</label>
+              <textarea class="textarea" id="ds-options" name="options" rows="3" spellcheck="false" placeholder='{"pool_size": 5}'></textarea>
+            </div>
+          </div>
+          <div class="form-actions">
+            <button type="submit" class="btn btn--accent" id="ds-submit">保存数据源</button>
+            <span class="meta" id="ds-form-hint"></span>
+          </div>
+        </fieldset>
+      </form>
+    </section>
+
+    <section class="section" aria-labelledby="tool-heading">
+      <div class="section-head">
+        <h2 id="tool-heading">查询工具</h2>
+        <span class="meta" id="tool-count"></span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table" id="tool-table">
+          <thead>
+            <tr>
+              <th>名称</th>
+              <th>数据源</th>
+              <th>数据库</th>
+              <th>描述</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="tool-body"></tbody>
+        </table>
+      </div>
+      <p class="empty hidden" id="tool-empty">暂无查询工具。</p>
+
+      <form class="admin-form" id="tool-form" novalidate>
+        <fieldset>
+          <legend>添加查询工具</legend>
+          <div class="form-grid">
+            <div class="field">
+              <label for="t-name">名称</label>
+              <input class="input" id="t-name" name="name" required autocomplete="off" spellcheck="false" placeholder="query_orders">
+            </div>
+            <div class="field">
+              <label for="t-ds">数据源</label>
+              <select class="input" id="t-ds" name="datasource"></select>
+            </div>
+            <div class="field">
+              <label for="t-db">数据库</label>
+              <input class="input" id="t-db" name="database" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="field field--wide">
+              <label for="t-desc">描述</label>
+              <input class="input" id="t-desc" name="description" autocomplete="off">
+            </div>
+            <div class="field field--wide">
+              <label for="t-template">模板</label>
+              <textarea class="textarea" id="t-template" name="template" rows="3" spellcheck="false" placeholder="SELECT * FROM orders WHERE id = :id"></textarea>
+            </div>
+            <div class="field field--wide">
+              <label for="t-schema">输入 Schema (JSON)</label>
+              <textarea class="textarea" id="t-schema" name="input_schema" rows="4" spellcheck="false">{"type":"object","properties":{}}</textarea>
+            </div>
+          </div>
+          <div class="form-actions">
+            <button type="submit" class="btn btn--accent" id="tool-submit">保存工具</button>
+          </div>
+        </fieldset>
+      </form>
+    </section>
+  </main>
+</div>
+<script>/*@@BRIDGE@@*/</script>
+<script>
+(function () {
+  'use strict';
+
+  var state = { datasources: [], tools: [], busy: false };
+  var bannerEl = document.getElementById('banner');
+
+  function byId(id) { return document.getElementById(id); }
+
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function showError(message) {
+    bannerEl.textContent = '';
+    var box = el('div', 'error-banner');
+    box.setAttribute('role', 'alert');
+    box.appendChild(el('span', 'error-tag', '错误'));
+    box.appendChild(el('span', '', message));
+    bannerEl.appendChild(box);
+    var first = bannerEl.querySelector('button, input, select, textarea');
+    if (first) first.focus();
+    window.McpApp.setSize();
+  }
+
+  function showOk(message) {
+    bannerEl.textContent = '';
+    var box = el('div', 'notice notice--ok');
+    box.appendChild(el('span', '', message));
+    bannerEl.appendChild(box);
+    window.McpApp.setSize();
+  }
+
+  function clearBanner() {
+    bannerEl.textContent = '';
+  }
+
+  function resultText(res) {
+    var parts = [];
+    if (res && Array.isArray(res.content)) {
+      res.content.forEach(function (item) {
+        if (item && item.type === 'text' && typeof item.text === 'string') parts.push(item.text);
+      });
+    }
+    return parts.join('\n') || '工具调用失败';
+  }
+
+  function callTool(name, args) {
+    return window.McpApp.callTool(name, args || {}).then(function (res) {
+      if (res && res.isError) throw new Error(resultText(res));
+      var data = window.McpApp.extractData(res);
+      if (data && !Array.isArray(data) && data.success === false) {
+        throw new Error(data.error || '操作失败');
+      }
+      return data;
+    });
+  }
+
+  function credentialLabel(cfg) {
+    var conn = cfg && cfg.connection ? cfg.connection : {};
+    if (conn.password === '***') return '已配置';
+    if (conn.password) return '已配置';
+    return '未配置';
+  }
+
+  function connectionLabel(cfg) {
+    var conn = cfg && cfg.connection ? cfg.connection : {};
+    if (cfg && cfg.type === 'sqlite' && conn.path) return conn.path;
+    if (!conn.host) return '—';
+    return conn.port ? conn.host + ':' + conn.port : conn.host;
+  }
+
+  function renderDatasources() {
+    var body = byId('ds-body');
+    var select = byId('t-ds');
+    body.textContent = '';
+    select.textContent = '';
+    state.datasources.forEach(function (cfg) {
+      var row = el('tr');
+      row.appendChild(el('td', 'mono', cfg.name));
+      var typeTd = el('td');
+      typeTd.appendChild(el('span', 'badge badge--type', cfg.type || 'unknown'));
+      row.appendChild(typeTd);
+      row.appendChild(el('td', 'mono', connectionLabel(cfg)));
+      row.appendChild(el('td', '', cfg.description || '—'));
+      row.appendChild(el('td', '', credentialLabel(cfg)));
+
+      var actions = el('td');
+      var btn = el('button', 'btn btn--sm btn--danger', '删除');
+      btn.type = 'button';
+      bindTwoStepDelete(btn, function () {
+        return callTool('unregister_datasource', { name: cfg.name }).then(function () {
+          showOk('已删除数据源 ' + cfg.name);
+          return loadAll();
+        });
+      });
+      actions.appendChild(btn);
+      row.appendChild(actions);
+      body.appendChild(row);
+
+      var opt = el('option', '', cfg.name);
+      opt.value = cfg.name;
+      select.appendChild(opt);
+    });
+
+    byId('ds-count').textContent = state.datasources.length + ' 个';
+    byId('ds-empty').classList.toggle('hidden', state.datasources.length > 0);
+    if (!state.datasources.length) {
+      var ph = el('option', '', '（请先添加数据源）');
+      ph.value = '';
+      select.appendChild(ph);
+    }
+    window.McpApp.setSize();
+  }
+
+  function renderTools() {
+    var body = byId('tool-body');
+    body.textContent = '';
+    state.tools.forEach(function (tool) {
+      var row = el('tr');
+      row.appendChild(el('td', 'mono', tool.name));
+      row.appendChild(el('td', 'mono', tool.datasource || '—'));
+      row.appendChild(el('td', 'mono', tool.database || '—'));
+      row.appendChild(el('td', '', tool.description || '—'));
+
+      var actions = el('td');
+      var btn = el('button', 'btn btn--sm btn--danger', '删除');
+      btn.type = 'button';
+      bindTwoStepDelete(btn, function () {
+        return callTool('unregister_tool', { name: tool.name }).then(function () {
+          showOk('已删除工具 ' + tool.name);
+          return loadAll();
+        });
+      });
+      actions.appendChild(btn);
+      row.appendChild(actions);
+      body.appendChild(row);
+    });
+
+    byId('tool-count').textContent = state.tools.length + ' 个';
+    byId('tool-empty').classList.toggle('hidden', state.tools.length > 0);
+    window.McpApp.setSize();
+  }
+
+  /* Sandboxed apps cannot use window.confirm; arm the button instead. */
+  function bindTwoStepDelete(btn, action) {
+    var original = btn.textContent;
+    var timer = 0;
+    function reset() {
+      if (timer) window.clearTimeout(timer);
+      timer = 0;
+      btn.textContent = original;
+      btn.classList.remove('is-armed');
+    }
+    btn.addEventListener('blur', reset);
+    btn.addEventListener('click', function () {
+      if (!btn.classList.contains('is-armed')) {
+        btn.classList.add('is-armed');
+        btn.textContent = '确认删除？';
+        timer = window.setTimeout(reset, 5000);
+        return;
+      }
+      reset();
+      if (state.busy) return;
+      state.busy = true;
+      btn.disabled = true;
+      clearBanner();
+      action().catch(showError).then(function () {
+        btn.disabled = false;
+        state.busy = false;
+        window.McpApp.setSize();
+      });
+    });
+  }
+
+  function loadAll() {
+    clearBanner();
+    return Promise.all([
+      callTool('list_datasources_admin', {}),
+      callTool('list_tools_admin', {})
+    ]).then(function (results) {
+      state.datasources = Array.isArray(results[0]) ? results[0] : [];
+      state.tools = Array.isArray(results[1]) ? results[1] : [];
+      renderDatasources();
+      renderTools();
+    }).catch(showError);
+  }
+
+  function buildConnection(form) {
+    var conn = {};
+    var host = byId('ds-host').value.trim();
+    var port = byId('ds-port').value.trim();
+    var username = byId('ds-user').value.trim();
+    var password = byId('ds-pass').value;
+    var defaultDb = byId('ds-db').value.trim();
+    var path = byId('ds-path').value.trim();
+    if (host) conn.host = host;
+    if (port) {
+      var n = Number(port);
+      if (!Number.isFinite(n) || n < 1 || n > 65535) throw new Error('端口必须是 1-65535 的整数');
+      conn.port = n;
+    }
+    if (username) conn.username = username;
+    if (password) conn.password = password;
+    if (defaultDb) conn.default_database = defaultDb;
+    if (path) conn.path = path;
+    return conn;
+  }
+
+  function parseOptions(text) {
+    var raw = String(text || '').trim();
+    if (!raw) return undefined;
+    var parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw new Error('额外选项不是合法 JSON: ' + err.message);
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('额外选项必须是 JSON 对象');
+    }
+    return parsed;
+  }
+
+  byId('ds-form').addEventListener('submit', function (event) {
+    event.preventDefault();
+    if (state.busy) return;
+    var name = byId('ds-name').value.trim();
+    var type = byId('ds-type').value;
+    var passwordInput = byId('ds-pass');
+    if (!name) { showError('请填写数据源名称'); byId('ds-name').focus(); return; }
+    var args;
+    try {
+      args = {
+        name: name,
+        type: type,
+        description: byId('ds-desc').value.trim(),
+        connection: buildConnection()
+      };
+      var options = parseOptions(byId('ds-options').value);
+      if (options) args.options = options;
+    } catch (err) {
+      showError(err.message);
+      return;
+    }
+    passwordInput.value = '';
+    state.busy = true;
+    var submit = byId('ds-submit');
+    submit.disabled = true;
+    clearBanner();
+    callTool('register_datasource', args).then(function () {
+      byId('ds-form').reset();
+      showOk('已保存数据源 ' + name + '（密码不回显）');
+      return loadAll();
+    }).catch(showError).then(function () {
+      passwordInput.value = '';
+      submit.disabled = false;
+      state.busy = false;
+      window.McpApp.setSize();
+    });
+  });
+
+  byId('tool-form').addEventListener('submit', function (event) {
+    event.preventDefault();
+    if (state.busy) return;
+    var name = byId('t-name').value.trim();
+    var datasource = byId('t-ds').value;
+    var template = byId('t-template').value.trim();
+    var schemaText = byId('t-schema').value.trim();
+    if (!name) { showError('请填写工具名称'); byId('t-name').focus(); return; }
+    if (!datasource) { showError('请选择数据源'); byId('t-ds').focus(); return; }
+    if (!template) { showError('请填写模板'); byId('t-template').focus(); return; }
+    var schema;
+    try {
+      schema = JSON.parse(schemaText || '{"type":"object","properties":{}}');
+    } catch (err) {
+      showError('输入 Schema 不是合法 JSON: ' + err.message);
+      return;
+    }
+    if (schema === null || typeof schema !== 'object' || Array.isArray(schema)) {
+      showError('输入 Schema 必须是 JSON 对象');
+      return;
+    }
+    var args = {
+      name: name,
+      description: byId('t-desc').value.trim(),
+      datasource: datasource,
+      database: byId('t-db').value.trim(),
+      template: template,
+      input_schema: schema
+    };
+    state.busy = true;
+    var submit = byId('tool-submit');
+    submit.disabled = true;
+    clearBanner();
+    callTool('register_tool', args).then(function () {
+      byId('tool-form').reset();
+      showOk('已保存工具 ' + name);
+      return loadAll();
+    }).catch(showError).then(function () {
+      submit.disabled = false;
+      state.busy = false;
+      window.McpApp.setSize();
+    });
+  });
+
+  byId('refresh').addEventListener('click', function () {
+    if (state.busy) return;
+    loadAll();
+  });
+
+  window.McpApp.init({ name: 'adb-link-admin', version: '1.0.0' })
+    .then(loadAll)
+    .catch(function (err) {
+      showError('无法连接到 MCP Apps 宿主: ' + (err && err.message ? err.message : String(err)));
+    });
+})();
+</script>
+</body>
+</html>

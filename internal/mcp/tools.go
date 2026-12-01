@@ -25,6 +25,7 @@ func RegisterCoreTools(srv *Server, c *services.Container) {
 		Name:        "list_datasources",
 		Description: "List all configured datasources, including name, type, description, dialect info, and server metadata (version, sql_mode, timezone, extensions).",
 		InputSchema: schemaObject(nil, nil),
+		Meta:        uiMeta("ui://adb-link/datasources.html"),
 	}, func(ctx context.Context, args map[string]any) (string, error) {
 		user := userFromCtx(ctx)
 		all := c.ConfigService.ListDatasources()
@@ -119,6 +120,7 @@ func RegisterCoreTools(srv *Server, c *services.Container) {
 	srv.RegisterTool(Tool{
 		Name:        "execute_query",
 		Description: "Execute a query on a specified datasource and database, returning structured results.",
+		Meta:        uiMeta("ui://adb-link/query-result.html"),
 		InputSchema: schemaObject(map[string]any{
 			"datasource_name": prop("string", "Datasource name"),
 			"database":        prop("string", "Database name (index for ES, schema for Oracle, database for MongoDB/Milvus/GaussDB/TiDB, ignored for Redis)"),
@@ -144,6 +146,7 @@ func RegisterCoreTools(srv *Server, c *services.Container) {
 	srv.RegisterTool(Tool{
 		Name:        "explain_query",
 		Description: "Get the execution plan for a SQL statement. Supports MySQL, PostgreSQL, SQLite, ClickHouse, GaussDB, TiDB, and MSSQL.",
+		Meta:        uiMeta("ui://adb-link/explain-plan.html"),
 		InputSchema: schemaObject(map[string]any{
 			"datasource_name": prop("string", "Datasource name"),
 			"database":        prop("string", "Database name"),
@@ -256,10 +259,11 @@ func RegisterCoreTools(srv *Server, c *services.Container) {
 		return jsonString(map[string]any{"success": true, "data": result})
 	})
 
-	// register_tool
+	// register_tool (admin, app-only). The model never sees this tool; the
+	// admin App calls it through the bridge.
 	srv.RegisterTool(Tool{
 		Name:        "register_tool",
-		Description: "Dynamically register a new query tool. The tool becomes available immediately and is persisted.",
+		Description: "Admin only: register a query tool and persist it to config.",
 		InputSchema: schemaObject(map[string]any{
 			"name":         prop("string", "Tool name (unique identifier)"),
 			"description":  prop("string", "Tool description"),
@@ -268,12 +272,10 @@ func RegisterCoreTools(srv *Server, c *services.Container) {
 			"database":     propWithDefault("string", "Target database", ""),
 			"input_schema": prop("object", "JSON Schema object defining the tool's input parameters (type, properties, required)"),
 		}, []string{"name", "description", "datasource", "template", "input_schema"}),
+		AdminOnly: true,
+		AppOnly:   true,
+		Meta:      appOnlyMeta(),
 	}, func(ctx context.Context, args map[string]any) (string, error) {
-		name := stringArg(args, "name")
-		if _, err := c.ConfigService.GetTool(name); err == nil {
-			return jsonString(map[string]any{"success": false, "error": "Tool '" + name + "' already exists"})
-		}
-		// Parse input_schema — accept either a JSON string or a map
 		var schemaBytes []byte
 		switch v := args["input_schema"].(type) {
 		case string:
@@ -281,59 +283,52 @@ func RegisterCoreTools(srv *Server, c *services.Container) {
 		case map[string]any:
 			b, err := json.Marshal(v)
 			if err != nil {
-				return jsonString(map[string]any{"success": false, "error": "Invalid input_schema: " + err.Error()})
+				return "", fmt.Errorf("invalid input_schema: %w", err)
 			}
 			schemaBytes = b
 		default:
-			return jsonString(map[string]any{"success": false, "error": "input_schema must be a JSON Schema object"})
-		}
-		// Validate it's a valid JSON object
-		var schemaMap map[string]any
-		if err := json.Unmarshal(schemaBytes, &schemaMap); err != nil {
-			return jsonString(map[string]any{"success": false, "error": "Invalid input_schema JSON: " + err.Error()})
+			return "", fmt.Errorf("input_schema must be a JSON Schema object")
 		}
 		tool := &models.ToolConfig{
 			Kind:        "tool",
-			Name:        name,
+			Name:        stringArg(args, "name"),
 			Description: stringArg(args, "description"),
 			Datasource:  stringArg(args, "datasource"),
 			Database:    stringArg(args, "database"),
 			Template:    stringArg(args, "template"),
 			InputSchema: schemaBytes,
 		}
-		c.ConfigService.RegisterTool(tool)
-		RegisterDynamicTool(srv, c, tool)
-		filePath, err := c.ConfigService.PersistTool(tool)
+		filePath, err := c.AdminService.RegisterTool(ctx, tool)
 		if err != nil {
 			return "", err
 		}
-		services.AuditLog().Printf("user=%s | action=register_tool | tool=%s", userFromCtx(ctx), name)
-		return jsonString(map[string]any{"success": true, "name": name, "persisted_to": filePath})
+		RegisterDynamicTool(srv, c, tool)
+		return jsonString(map[string]any{"success": true, "name": tool.Name, "persisted_to": filePath})
 	})
 
-	// unregister_tool
+	// unregister_tool (admin, app-only)
 	srv.RegisterTool(Tool{
 		Name:        "unregister_tool",
-		Description: "Unregister a tool. Removes it from memory and deletes the config file.",
+		Description: "Admin only: unregister a tool, removing it from memory and config.",
 		InputSchema: schemaObject(map[string]any{
 			"name": prop("string", "Name of the tool to unregister"),
 		}, []string{"name"}),
+		AdminOnly: true,
+		AppOnly:   true,
+		Meta:      appOnlyMeta(),
 	}, func(ctx context.Context, args map[string]any) (string, error) {
 		name := stringArg(args, "name")
-		if _, err := c.ConfigService.GetTool(name); err != nil {
-			return jsonString(map[string]any{"success": false, "error": "Tool '" + name + "' not found"})
+		if err := c.AdminService.UnregisterTool(ctx, name); err != nil {
+			return "", err
 		}
-		c.ConfigService.UnregisterTool(name)
 		srv.UnregisterTool(name)
-		c.ConfigService.RemoveToolFile(name)
-		services.AuditLog().Printf("user=%s | action=unregister_tool | tool=%s", userFromCtx(ctx), name)
 		return jsonString(map[string]any{"success": true, "name": name})
 	})
 
-	// register_datasource
+	// register_datasource (admin, app-only)
 	srv.RegisterTool(Tool{
 		Name:        "register_datasource",
-		Description: "Dynamically register a new datasource. The connection is validated before registration. The datasource is persisted to config.",
+		Description: "Admin only: validate, register and persist a datasource.",
 		InputSchema: schemaObject(map[string]any{
 			"name":        prop("string", "Datasource name (unique identifier)"),
 			"type":        prop("string", "Database type: mysql, postgresql, sqlite, clickhouse, mssql, elasticsearch, hive, gaussdb, redis, mongodb, milvus, oracle, tidb"),
@@ -341,14 +336,10 @@ func RegisterCoreTools(srv *Server, c *services.Container) {
 			"connection":  prop("object", "Connection config: {host, port, username, password, default_database, path}"),
 			"options":     prop("object", "Additional options (pool_size, etc.)"),
 		}, []string{"name", "type", "connection"}),
+		AdminOnly: true,
+		AppOnly:   true,
+		Meta:      appOnlyMeta(),
 	}, func(ctx context.Context, args map[string]any) (string, error) {
-		name := stringArg(args, "name")
-		if name == "" {
-			return jsonString(map[string]any{"success": false, "error": "name is required"})
-		}
-		if _, err := c.ConfigService.GetDatasource(name); err == nil {
-			return jsonString(map[string]any{"success": false, "error": "Datasource '" + name + "' already exists"})
-		}
 		var conn models.ConnectionConfig
 		switch v := args["connection"].(type) {
 		case map[string]any:
@@ -357,7 +348,7 @@ func RegisterCoreTools(srv *Server, c *services.Container) {
 		case string:
 			_ = json.Unmarshal([]byte(v), &conn)
 		default:
-			return jsonString(map[string]any{"success": false, "error": "connection must be an object"})
+			return "", fmt.Errorf("connection must be an object")
 		}
 		var options map[string]any
 		if v, ok := args["options"].(map[string]any); ok {
@@ -365,63 +356,87 @@ func RegisterCoreTools(srv *Server, c *services.Container) {
 		}
 		cfg := &models.DatasourceConfig{
 			Kind:        "datasource",
-			Name:        name,
+			Name:        stringArg(args, "name"),
 			Type:        models.DatabaseType(stringArg(args, "type")),
 			Description: stringArg(args, "description"),
 			Connection:  conn,
 			Options:     options,
 		}
-		c.ConfigService.RegisterDatasource(cfg)
-		if services.IsNonSQLType(cfg.Type) {
-			client, _, err := c.ConnectionService.GetNonSQLClient(name)
-			if err != nil {
-				c.ConfigService.UnregisterDatasource(name)
-				return jsonString(map[string]any{"success": false, "error": "Connection validation failed: " + err.Error()})
-			}
-			if err := client.Ping(ctx); err != nil {
-				c.ConfigService.UnregisterDatasource(name)
-				c.ConnectionService.Invalidate(name)
-				return jsonString(map[string]any{"success": false, "error": "Connection validation failed: " + err.Error()})
-			}
-		} else {
-			db, _, err := c.ConnectionService.GetSQLDB(name, "")
-			if err != nil {
-				c.ConfigService.UnregisterDatasource(name)
-				return jsonString(map[string]any{"success": false, "error": "Connection validation failed: " + err.Error()})
-			}
-			if err := db.PingContext(ctx); err != nil {
-				c.ConfigService.UnregisterDatasource(name)
-				c.ConnectionService.Invalidate(name)
-				return jsonString(map[string]any{"success": false, "error": "Connection validation failed: " + err.Error()})
-			}
-		}
-		c.ConnectionService.Invalidate(name)
-		filePath, err := c.ConfigService.PersistDatasource(cfg)
+		filePath, err := c.AdminService.RegisterDatasource(ctx, cfg)
 		if err != nil {
-			return jsonString(map[string]any{"success": false, "error": err.Error()})
+			return "", err
 		}
-		services.AuditLog().Printf("user=%s | action=register_datasource | datasource=%s | type=%s",
-			userFromCtx(ctx), name, cfg.Type)
-		return jsonString(map[string]any{"success": true, "name": name, "persisted_to": filePath})
+		return jsonString(map[string]any{"success": true, "name": cfg.Name, "persisted_to": filePath})
 	})
 
-	// unregister_datasource
+	// unregister_datasource (admin, app-only)
 	srv.RegisterTool(Tool{
 		Name:        "unregister_datasource",
-		Description: "Unregister a datasource. Removes it from memory, closes connections, and deletes the config file.",
+		Description: "Admin only: unregister a datasource, closing connections and deleting its config.",
 		InputSchema: schemaObject(map[string]any{
 			"name": prop("string", "Name of the datasource to unregister"),
 		}, []string{"name"}),
+		AdminOnly: true,
+		AppOnly:   true,
+		Meta:      appOnlyMeta(),
 	}, func(ctx context.Context, args map[string]any) (string, error) {
 		name := stringArg(args, "name")
-		if _, err := c.ConfigService.GetDatasource(name); err != nil {
-			return jsonString(map[string]any{"success": false, "error": "Datasource '" + name + "' not found"})
+		if err := c.AdminService.UnregisterDatasource(ctx, name); err != nil {
+			return "", err
 		}
-		c.ConfigService.UnregisterDatasource(name)
-		c.ConnectionService.Invalidate(name)
-		c.ConfigService.RemoveDatasourceFile(name)
-		services.AuditLog().Printf("user=%s | action=unregister_datasource | datasource=%s", userFromCtx(ctx), name)
 		return jsonString(map[string]any{"success": true, "name": name})
+	})
+
+	// list_datasources_admin (admin, app-only): full configs with credentials
+	// masked, used by the admin App. Never exposed to the model.
+	srv.RegisterTool(Tool{
+		Name:        "list_datasources_admin",
+		Description: "Admin only: list datasource configs with credentials masked.",
+		InputSchema: schemaObject(nil, nil),
+		AdminOnly:   true,
+		AppOnly:     true,
+		Meta:        appOnlyMeta(),
+	}, func(ctx context.Context, args map[string]any) (string, error) {
+		list, err := c.AdminService.ListDatasources(ctx)
+		if err != nil {
+			return "", err
+		}
+		return jsonString(list)
+	})
+
+	// list_tools_admin (admin, app-only)
+	srv.RegisterTool(Tool{
+		Name:        "list_tools_admin",
+		Description: "Admin only: list registered query tools.",
+		InputSchema: schemaObject(nil, nil),
+		AdminOnly:   true,
+		AppOnly:     true,
+		Meta:        appOnlyMeta(),
+	}, func(ctx context.Context, args map[string]any) (string, error) {
+		list, err := c.AdminService.ListTools(ctx)
+		if err != nil {
+			return "", err
+		}
+		return jsonString(list)
+	})
+
+	// open_datasource_admin: the only model-visible admin entry. It carries the
+	// admin.html resource binding so Apps hosts can render the console.
+	srv.RegisterTool(Tool{
+		Name:        "open_datasource_admin",
+		Description: "Open the datasource/tool admin console (MCP App). Admin only; management tools stay app-only.",
+		InputSchema: schemaObject(nil, nil),
+		AdminOnly:   true,
+		Meta:        uiMeta("ui://adb-link/admin.html"),
+	}, func(ctx context.Context, args map[string]any) (string, error) {
+		if err := c.AdminService.RequireAdmin(ctx); err != nil {
+			return "", err
+		}
+		return jsonString(map[string]any{
+			"success":  true,
+			"admin_ui": "ui://adb-link/admin.html",
+			"message":  "Admin console opened. Management tools are only reachable from this app.",
+		})
 	})
 }
 

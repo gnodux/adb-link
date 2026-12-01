@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -15,6 +16,65 @@ import (
 )
 
 var envVarRegex = regexp.MustCompile(`\$\{(\w+)\}`)
+
+// resourceNameRE restricts names used in config file paths. It blocks path
+// separators, traversal ("." / "..") and leading punctuation.
+var resourceNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// ErrInvalidResourceName is returned when a datasource or tool name cannot be
+// used safely as a config file name.
+var ErrInvalidResourceName = errors.New("invalid resource name")
+
+// ValidateResourceName reports whether name is safe to embed in a config file
+// name. Names are limited to 64 characters of letters, digits, dot, dash and
+// underscore, starting alphanumerically.
+func ValidateResourceName(name string) error {
+	if !resourceNameRE.MatchString(name) {
+		return fmt.Errorf("%w: %q", ErrInvalidResourceName, name)
+	}
+	return nil
+}
+
+// atomicWriteFile writes data to path with perm using a temp file and rename,
+// so readers and crashes never observe a partial config. The parent directory
+// is created 0700 and tightened best-effort.
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		slog.Warn("failed to tighten config dir permissions", "dir", dir, "err", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Chmod(tmpName, perm); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
 
 // ReloadCallback is invoked after a successful hot-reload. The callback is
 // expected to refresh any derived state (e.g. permission rules, cached
@@ -32,6 +92,7 @@ type configSnapshot struct {
 	Toolsets    map[string]*models.ToolsetConfig
 	AuthUsers   map[string]*models.AuthUser // keyed by api_key
 	Permissions []*models.PermissionConfig
+	Server      *models.ServerMeta
 }
 
 func newEmptySnapshot() *configSnapshot {
@@ -126,6 +187,17 @@ func (cs *ConfigService) AllTools() []*models.ToolConfig {
 	return out
 }
 
+// AllDatasources returns a snapshot slice of every loaded datasource config.
+// The slice is owned by the caller; the underlying configs are immutable.
+func (cs *ConfigService) AllDatasources() []*models.DatasourceConfig {
+	snap := cs.snapshot()
+	out := make([]*models.DatasourceConfig, 0, len(snap.Datasources))
+	for _, ds := range snap.Datasources {
+		out = append(out, ds)
+	}
+	return out
+}
+
 // AllToolsets returns a snapshot slice of every loaded toolset.
 func (cs *ConfigService) AllToolsets() []*models.ToolsetConfig {
 	snap := cs.snapshot()
@@ -150,6 +222,12 @@ func (cs *ConfigService) AllPermissions() []*models.PermissionConfig {
 // AllMetadata returns the metadata configs. Read-only.
 func (cs *ConfigService) AllMetadata() []*models.MetadataConfig {
 	return cs.snapshot().Metadata
+}
+
+// ServerMeta returns the optional server instance metadata (from the "server:"
+// block of a users document), or nil when not configured. Read-only.
+func (cs *ConfigService) ServerMeta() *models.ServerMeta {
+	return cs.snapshot().Server
 }
 
 // RegisterTool stores a new tool definition by swapping in a snapshot whose
@@ -180,24 +258,34 @@ func (cs *ConfigService) UnregisterTool(name string) *models.ToolConfig {
 
 // PersistTool writes a tool config to a YAML file.
 func (cs *ConfigService) PersistTool(tool *models.ToolConfig) (string, error) {
+	if err := ValidateResourceName(tool.Name); err != nil {
+		return "", err
+	}
 	filePath := filepath.Join(cs.configDir, fmt.Sprintf("tool-%s.yaml", tool.Name))
 	data, err := yaml.Marshal(tool)
 	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(filePath, data, 0644); err != nil {
+	if err := atomicWriteFile(filePath, data, 0o600); err != nil {
 		return "", err
 	}
 	return filePath, nil
 }
 
-// RemoveToolFile removes the persisted YAML file for a tool.
-func (cs *ConfigService) RemoveToolFile(name string) bool {
+// RemoveToolFile removes the persisted YAML file for a tool. It reports
+// whether a file was removed; a missing file is (false, nil).
+func (cs *ConfigService) RemoveToolFile(name string) (bool, error) {
+	if err := ValidateResourceName(name); err != nil {
+		return false, err
+	}
 	filePath := filepath.Join(cs.configDir, fmt.Sprintf("tool-%s.yaml", name))
 	if err := os.Remove(filePath); err != nil {
-		return false
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
 	}
-	return true
+	return true, nil
 }
 
 // RegisterDatasource stores a new datasource definition by swapping in a snapshot
@@ -228,25 +316,35 @@ func (cs *ConfigService) UnregisterDatasource(name string) *models.DatasourceCon
 
 // PersistDatasource writes a datasource config to a YAML file.
 func (cs *ConfigService) PersistDatasource(cfg *models.DatasourceConfig) (string, error) {
+	if err := ValidateResourceName(cfg.Name); err != nil {
+		return "", err
+	}
 	filePath := filepath.Join(cs.configDir, fmt.Sprintf("datasource-%s.yaml", cfg.Name))
 	cfg.Kind = "datasource"
 	data, err := yaml.Marshal(cfg)
 	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(filePath, data, 0644); err != nil {
+	if err := atomicWriteFile(filePath, data, 0o600); err != nil {
 		return "", err
 	}
 	return filePath, nil
 }
 
-// RemoveDatasourceFile removes the persisted YAML file for a datasource.
-func (cs *ConfigService) RemoveDatasourceFile(name string) bool {
+// RemoveDatasourceFile removes the persisted YAML file for a datasource. It
+// reports whether a file was removed; a missing file is (false, nil).
+func (cs *ConfigService) RemoveDatasourceFile(name string) (bool, error) {
+	if err := ValidateResourceName(name); err != nil {
+		return false, err
+	}
 	filePath := filepath.Join(cs.configDir, fmt.Sprintf("datasource-%s.yaml", name))
 	if err := os.Remove(filePath); err != nil {
-		return false
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
 	}
-	return true
+	return true, nil
 }
 
 // Reload re-reads every YAML file in the configured directory and atomically
@@ -281,6 +379,7 @@ func cloneSnapshot(src *configSnapshot) *configSnapshot {
 		Toolsets:    make(map[string]*models.ToolsetConfig, len(src.Toolsets)),
 		AuthUsers:   make(map[string]*models.AuthUser, len(src.AuthUsers)),
 		Permissions: append([]*models.PermissionConfig(nil), src.Permissions...),
+		Server:      src.Server,
 	}
 	for k, v := range src.Datasources {
 		dst.Datasources[k] = v
@@ -410,6 +509,12 @@ func dispatchDocumentInto(doc map[string]any, source string, snap *configSnapsho
 		if err := yaml.Unmarshal(data, &cfg); err != nil {
 			slog.Warn("Failed to parse users", "source", source, "error", err)
 			return
+		}
+		if cfg.Server != nil {
+			if snap.Server != nil {
+				slog.Warn("Multiple server blocks found, using the last one", "source", source)
+			}
+			snap.Server = cfg.Server
 		}
 		for i := range cfg.Users {
 			user := &cfg.Users[i]

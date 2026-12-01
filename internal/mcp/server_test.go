@@ -2,422 +2,248 @@ package mcp
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
+	"errors"
+	"strings"
+	"sync/atomic"
 	"testing"
+
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// makeRequest builds a Request struct for testing.
-func makeRequest(method string, id int, params any) *Request {
-	idJSON, _ := json.Marshal(id)
-	var paramsJSON json.RawMessage
-	if params != nil {
-		paramsJSON, _ = json.Marshal(params)
+func connectTestClient(t *testing.T, srv *Server) *sdkmcp.ClientSession {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	serverTransport, clientTransport := sdkmcp.NewInMemoryTransports()
+	go func() {
+		_ = srv.sdk.Run(ctx, serverTransport)
+	}()
+
+	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		cancel()
+		t.Fatalf("connect: %v", err)
 	}
-	return &Request{JSONRPC: "2.0", ID: idJSON, Method: method, Params: paramsJSON}
+	t.Cleanup(func() {
+		_ = session.Close()
+		cancel()
+	})
+	return session
 }
 
-func TestNewServer(t *testing.T) {
-	srv := NewServer("test", "1.0.0")
-	if srv == nil {
-		t.Fatal("NewServer returned nil")
+func TestInitializeUsesLiveMeta(t *testing.T) {
+	srv := NewServer("adb-link", "9.9.9")
+	srv.SetMetaProvider(func() (string, string) {
+		return "adb-link-prod", "# adb-link-prod\n...instructions..."
+	})
+	session := connectTestClient(t, srv)
+
+	res := session.InitializeResult()
+	if res == nil {
+		t.Fatal("missing initialize result")
 	}
-	if len(srv.tools) != 0 {
-		t.Fatalf("expected empty tools map, got %d entries", len(srv.tools))
+	if res.ProtocolVersion == "" {
+		t.Fatal("empty protocol version")
+	}
+	if res.ServerInfo == nil || res.ServerInfo.Name != "adb-link-prod" {
+		t.Fatalf("serverInfo = %+v", res.ServerInfo)
+	}
+	if res.Instructions != "# adb-link-prod\n...instructions..." {
+		t.Fatalf("instructions = %q", res.Instructions)
+	}
+	if res.Capabilities == nil || res.Capabilities.Extensions[UIExtension] == nil {
+		t.Fatalf("ui extension not advertised: %+v", res.Capabilities)
+	}
+	if res.Capabilities.Resources == nil {
+		t.Fatal("resources capability missing")
 	}
 }
 
-func TestHandleRequest_InvalidJSONRPCVersion(t *testing.T) {
-	srv := NewServer("test", "1.0.0")
-	req := &Request{JSONRPC: "1.0", Method: "initialize"}
-	req.ID, _ = json.Marshal(1)
+func TestInitializeMetaIsPerSession(t *testing.T) {
+	srv := NewServer("adb-link", "1.0.0")
+	var n atomic.Int32
+	srv.SetMetaProvider(func() (string, string) {
+		i := n.Add(1)
+		if i == 1 {
+			return "first", "first-instructions"
+		}
+		return "second", "second-instructions"
+	})
 
-	resp := srv.HandleRequest(context.Background(), req)
-	if resp == nil {
-		t.Fatal("expected response, got nil")
+	first := connectTestClient(t, srv)
+	if got := first.InitializeResult().ServerInfo.Name; got != "first" {
+		t.Fatalf("first name = %q", got)
 	}
-	if resp.Error == nil {
-		t.Fatal("expected error, got nil")
+
+	second := connectTestClient(t, srv)
+	if got := second.InitializeResult().ServerInfo.Name; got != "second" {
+		t.Fatalf("second name = %q", got)
 	}
-	if resp.Error.Code != ErrCodeInvalidRequest {
-		t.Fatalf("expected error code %d, got %d", ErrCodeInvalidRequest, resp.Error.Code)
+	// The first session's result must not have been mutated via the shared
+	// SDK implementation pointer.
+	if got := first.InitializeResult().ServerInfo.Name; got != "first" {
+		t.Fatalf("first name mutated to %q", got)
 	}
 }
 
-func TestHandleRequest_Initialize(t *testing.T) {
-	srv := NewServer("myserver", "2.0.0")
-	req := makeRequest("initialize", 1, nil)
+func TestToolsListAndUIMeta(t *testing.T) {
+	srv := NewServer("adb-link", "1.0.0")
+	srv.RegisterTool(Tool{
+		Name:        "list_datasources",
+		Description: "list",
+		InputSchema: schemaObject(nil, nil),
+		Meta:        uiMeta("ui://adb-link/datasources.html"),
+	}, func(context.Context, map[string]any) (string, error) { return `[]`, nil })
 
-	resp := srv.HandleRequest(context.Background(), req)
-	if resp == nil {
-		t.Fatal("expected response, got nil")
+	session := connectTestClient(t, srv)
+	res, err := session.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("list tools: %v", err)
 	}
-	if resp.Error != nil {
-		t.Fatalf("unexpected error: %v", resp.Error)
+	if len(res.Tools) != 1 {
+		t.Fatalf("tools = %d", len(res.Tools))
+	}
+	tool := res.Tools[0]
+	ui, ok := tool.Meta["ui"].(map[string]any)
+	if !ok || ui["resourceUri"] != "ui://adb-link/datasources.html" {
+		t.Fatalf("tool _meta = %#v", tool.Meta)
+	}
+}
+
+func TestCallToolTextStructuredAndError(t *testing.T) {
+	srv := NewServer("adb-link", "1.0.0")
+	srv.RegisterTool(Tool{
+		Name:        "plain",
+		InputSchema: schemaObject(nil, nil),
+	}, func(context.Context, map[string]any) (string, error) {
+		return `{"ok":true}`, nil
+	})
+	srv.RegisterTool(Tool{
+		Name:        "ui_tool",
+		InputSchema: schemaObject(nil, nil),
+		Meta:        uiMeta("ui://adb-link/query-result.html"),
+	}, func(context.Context, map[string]any) (string, error) {
+		return `{"columns":[],"rows":[]}`, nil
+	})
+	srv.RegisterTool(Tool{
+		Name:        "boom",
+		InputSchema: schemaObject(nil, nil),
+	}, func(context.Context, map[string]any) (string, error) {
+		return "", errors.New("boom")
+	})
+
+	session := connectTestClient(t, srv)
+	ctx := context.Background()
+
+	plain, err := session.CallTool(ctx, &sdkmcp.CallToolParams{Name: "plain"})
+	if err != nil {
+		t.Fatalf("plain: %v", err)
+	}
+	if plain.IsError || plain.StructuredContent != nil {
+		t.Fatalf("plain result = %+v", plain)
+	}
+	if text := textContent(t, plain); text != `{"ok":true}` {
+		t.Fatalf("plain text = %q", text)
 	}
 
-	result, ok := resp.Result.(map[string]any)
+	ui, err := session.CallTool(ctx, &sdkmcp.CallToolParams{Name: "ui_tool"})
+	if err != nil {
+		t.Fatalf("ui_tool: %v", err)
+	}
+	if ui.StructuredContent == nil {
+		t.Fatal("missing structuredContent")
+	}
+	if text := textContent(t, ui); !strings.Contains(text, `"columns"`) {
+		t.Fatalf("text fallback missing: %q", text)
+	}
+
+	boom, err := session.CallTool(ctx, &sdkmcp.CallToolParams{Name: "boom"})
+	if err != nil {
+		t.Fatalf("boom: %v", err)
+	}
+	if !boom.IsError || !strings.Contains(textContent(t, boom), "Error: boom") {
+		t.Fatalf("boom result = %+v", boom)
+	}
+}
+
+func TestCallToolUnknown(t *testing.T) {
+	srv := NewServer("adb-link", "1.0.0")
+	session := connectTestClient(t, srv)
+	if _, err := session.CallTool(context.Background(), &sdkmcp.CallToolParams{Name: "nope"}); err == nil {
+		t.Fatal("expected error for unknown tool")
+	}
+}
+
+func TestResourcesListAndRead(t *testing.T) {
+	srv := NewServer("adb-link", "1.0.0")
+	RegisterUIApps(srv)
+	session := connectTestClient(t, srv)
+	ctx := context.Background()
+
+	list, err := session.ListResources(ctx, nil)
+	if err != nil {
+		t.Fatalf("list resources: %v", err)
+	}
+	if len(list.Resources) != len(uiApps) {
+		t.Fatalf("resources = %d, want %d", len(list.Resources), len(uiApps))
+	}
+
+	for _, app := range uiApps {
+		res, err := session.ReadResource(ctx, &sdkmcp.ReadResourceParams{URI: app.URI})
+		if err != nil {
+			t.Fatalf("read %s: %v", app.URI, err)
+		}
+		if len(res.Contents) != 1 {
+			t.Fatalf("%s contents = %d", app.URI, len(res.Contents))
+		}
+		c := res.Contents[0]
+		if c.MIMEType != UIAppMIMEType {
+			t.Fatalf("%s mime = %q", app.URI, c.MIMEType)
+		}
+		if strings.Contains(c.Text, "/*@@STYLES@@*/") || strings.Contains(c.Text, "/*@@BRIDGE@@*/") {
+			t.Fatalf("%s still contains inline tokens", app.URI)
+		}
+		ui, ok := c.Meta["ui"].(map[string]any)
+		if !ok || ui["prefersBorder"] != true {
+			t.Fatalf("%s meta = %#v", app.URI, c.Meta)
+		}
+		if !strings.Contains(c.Text, "<!DOCTYPE html>") {
+			t.Fatalf("%s is not an HTML document", app.URI)
+		}
+	}
+}
+
+func TestUIToolStructuredContent(t *testing.T) {
+	srv := NewServer("adb-link", "1.0.0")
+	srv.RegisterTool(Tool{
+		Name:        "execute_query",
+		InputSchema: schemaObject(nil, nil),
+		Meta:        uiMeta("ui://adb-link/query-result.html"),
+	}, func(context.Context, map[string]any) (string, error) {
+		return `{"columns":["id"],"rows":[[1]],"truncated":false}`, nil
+	})
+	session := connectTestClient(t, srv)
+	res, err := session.CallTool(context.Background(), &sdkmcp.CallToolParams{Name: "execute_query"})
+	if err != nil {
+		t.Fatalf("call: %v", err)
+	}
+	sc, ok := res.StructuredContent.(map[string]any)
+	if !ok || sc["truncated"] != false {
+		t.Fatalf("structuredContent = %#v", res.StructuredContent)
+	}
+	if text := textContent(t, res); !strings.Contains(text, `"columns"`) {
+		t.Fatalf("text fallback = %q", text)
+	}
+}
+
+func textContent(t *testing.T, res *sdkmcp.CallToolResult) string {
+	t.Helper()
+	if len(res.Content) == 0 {
+		t.Fatal("empty content")
+	}
+	text, ok := res.Content[0].(*sdkmcp.TextContent)
 	if !ok {
-		t.Fatalf("expected map result, got %T", resp.Result)
+		t.Fatalf("content type = %T", res.Content[0])
 	}
-
-	if result["protocolVersion"] != ProtocolVersion {
-		t.Fatalf("expected protocolVersion %q, got %v", ProtocolVersion, result["protocolVersion"])
-	}
-
-	serverInfo, ok := result["serverInfo"].(map[string]any)
-	if !ok {
-		t.Fatalf("expected serverInfo map, got %T", result["serverInfo"])
-	}
-	if serverInfo["name"] != "myserver" {
-		t.Fatalf("expected serverInfo.name %q, got %v", "myserver", serverInfo["name"])
-	}
-	if serverInfo["version"] != "2.0.0" {
-		t.Fatalf("expected serverInfo.version %q, got %v", "2.0.0", serverInfo["version"])
-	}
-
-	caps, ok := result["capabilities"].(map[string]any)
-	if !ok {
-		t.Fatalf("expected capabilities map, got %T", result["capabilities"])
-	}
-	toolsCap, ok := caps["tools"].(map[string]any)
-	if !ok {
-		t.Fatalf("expected tools capability map, got %T", caps["tools"])
-	}
-	if toolsCap["listChanged"] != true {
-		t.Fatalf("expected listChanged=true, got %v", toolsCap["listChanged"])
-	}
-}
-
-func TestHandleRequest_Ping(t *testing.T) {
-	srv := NewServer("test", "1.0.0")
-	req := makeRequest("ping", 1, nil)
-
-	resp := srv.HandleRequest(context.Background(), req)
-	if resp == nil {
-		t.Fatal("expected response, got nil")
-	}
-	if resp.Error != nil {
-		t.Fatalf("unexpected error: %v", resp.Error)
-	}
-
-	result, ok := resp.Result.(map[string]any)
-	if !ok {
-		t.Fatalf("expected map result, got %T", resp.Result)
-	}
-	if len(result) != 0 {
-		t.Fatalf("expected empty result, got %v", result)
-	}
-}
-
-func TestHandleRequest_ToolsList_Empty(t *testing.T) {
-	srv := NewServer("test", "1.0.0")
-	req := makeRequest("tools/list", 1, nil)
-
-	resp := srv.HandleRequest(context.Background(), req)
-	if resp == nil {
-		t.Fatal("expected response, got nil")
-	}
-	if resp.Error != nil {
-		t.Fatalf("unexpected error: %v", resp.Error)
-	}
-
-	result, ok := resp.Result.(map[string]any)
-	if !ok {
-		t.Fatalf("expected map result, got %T", resp.Result)
-	}
-	tools, ok := result["tools"].([]Tool)
-	if !ok {
-		t.Fatalf("expected []Tool, got %T", result["tools"])
-	}
-	if len(tools) != 0 {
-		t.Fatalf("expected 0 tools, got %d", len(tools))
-	}
-}
-
-func TestHandleRequest_ToolsList_WithTools(t *testing.T) {
-	srv := NewServer("test", "1.0.0")
-	srv.RegisterTool(Tool{Name: "tool_a", Description: "first"}, func(ctx context.Context, args map[string]any) (string, error) {
-		return "a", nil
-	})
-	srv.RegisterTool(Tool{Name: "tool_b", Description: "second"}, func(ctx context.Context, args map[string]any) (string, error) {
-		return "b", nil
-	})
-
-	req := makeRequest("tools/list", 1, nil)
-	resp := srv.HandleRequest(context.Background(), req)
-	if resp == nil {
-		t.Fatal("expected response, got nil")
-	}
-	if resp.Error != nil {
-		t.Fatalf("unexpected error: %v", resp.Error)
-	}
-
-	result := resp.Result.(map[string]any)
-	tools := result["tools"].([]Tool)
-	if len(tools) != 2 {
-		t.Fatalf("expected 2 tools, got %d", len(tools))
-	}
-
-	names := map[string]bool{}
-	for _, tool := range tools {
-		names[tool.Name] = true
-	}
-	if !names["tool_a"] || !names["tool_b"] {
-		t.Fatalf("expected tool_a and tool_b, got %v", names)
-	}
-}
-
-func TestHandleRequest_ToolsCall_Success(t *testing.T) {
-	srv := NewServer("test", "1.0.0")
-	srv.RegisterTool(Tool{Name: "greet", Description: "greet"}, func(ctx context.Context, args map[string]any) (string, error) {
-		return "hello", nil
-	})
-
-	req := makeRequest("tools/call", 1, map[string]any{
-		"name":      "greet",
-		"arguments": map[string]any{},
-	})
-
-	resp := srv.HandleRequest(context.Background(), req)
-	if resp == nil {
-		t.Fatal("expected response, got nil")
-	}
-	if resp.Error != nil {
-		t.Fatalf("unexpected error: %v", resp.Error)
-	}
-
-	result := resp.Result.(map[string]any)
-	content := result["content"].([]map[string]any)
-	if len(content) != 1 {
-		t.Fatalf("expected 1 content item, got %d", len(content))
-	}
-	if content[0]["text"] != "hello" {
-		t.Fatalf("expected text %q, got %v", "hello", content[0]["text"])
-	}
-}
-
-func TestHandleRequest_ToolsCall_ToolNotFound(t *testing.T) {
-	srv := NewServer("test", "1.0.0")
-	req := makeRequest("tools/call", 1, map[string]any{
-		"name":      "nonexistent",
-		"arguments": map[string]any{},
-	})
-
-	resp := srv.HandleRequest(context.Background(), req)
-	if resp == nil {
-		t.Fatal("expected response, got nil")
-	}
-	if resp.Error == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if resp.Error.Code != ErrCodeMethodNotFound {
-		t.Fatalf("expected error code %d, got %d", ErrCodeMethodNotFound, resp.Error.Code)
-	}
-}
-
-func TestHandleRequest_ToolsCall_InvalidParams(t *testing.T) {
-	srv := NewServer("test", "1.0.0")
-	// Set Params to invalid JSON directly
-	req := makeRequest("tools/call", 1, nil)
-	req.Params = json.RawMessage(`{invalid json`)
-
-	resp := srv.HandleRequest(context.Background(), req)
-	if resp == nil {
-		t.Fatal("expected response, got nil")
-	}
-	if resp.Error == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if resp.Error.Code != ErrCodeInvalidParams {
-		t.Fatalf("expected error code %d, got %d", ErrCodeInvalidParams, resp.Error.Code)
-	}
-}
-
-func TestHandleRequest_ToolsCall_HandlerError(t *testing.T) {
-	srv := NewServer("test", "1.0.0")
-	srv.RegisterTool(Tool{Name: "fail", Description: "fails"}, func(ctx context.Context, args map[string]any) (string, error) {
-		return "", fmt.Errorf("something went wrong")
-	})
-
-	req := makeRequest("tools/call", 1, map[string]any{
-		"name":      "fail",
-		"arguments": map[string]any{},
-	})
-
-	resp := srv.HandleRequest(context.Background(), req)
-	if resp == nil {
-		t.Fatal("expected response, got nil")
-	}
-	if resp.Error != nil {
-		t.Fatalf("unexpected RPC error: %v", resp.Error)
-	}
-
-	result := resp.Result.(map[string]any)
-	if result["isError"] != true {
-		t.Fatalf("expected isError=true, got %v", result["isError"])
-	}
-	content := result["content"].([]map[string]any)
-	if content[0]["text"] != "Error: something went wrong" {
-		t.Fatalf("unexpected text: %v", content[0]["text"])
-	}
-}
-
-func TestHandleRequest_Initialized_NoResponse(t *testing.T) {
-	srv := NewServer("test", "1.0.0")
-	req := makeRequest("initialized", 1, nil)
-
-	resp := srv.HandleRequest(context.Background(), req)
-	if resp != nil {
-		t.Fatalf("expected nil response for initialized notification, got %v", resp)
-	}
-}
-
-func TestHandleRequest_UnknownMethod_WithID(t *testing.T) {
-	srv := NewServer("test", "1.0.0")
-	req := makeRequest("unknown/method", 1, nil)
-
-	resp := srv.HandleRequest(context.Background(), req)
-	if resp == nil {
-		t.Fatal("expected response, got nil")
-	}
-	if resp.Error == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if resp.Error.Code != ErrCodeMethodNotFound {
-		t.Fatalf("expected error code %d, got %d", ErrCodeMethodNotFound, resp.Error.Code)
-	}
-}
-
-func TestHandleRequest_UnknownNotification_NoResponse(t *testing.T) {
-	srv := NewServer("test", "1.0.0")
-	// No ID means it's a notification
-	req := &Request{JSONRPC: "2.0", Method: "unknown/notification"}
-
-	resp := srv.HandleRequest(context.Background(), req)
-	if resp != nil {
-		t.Fatalf("expected nil response for unknown notification, got %v", resp)
-	}
-}
-
-func TestRegisterTool_AppearsInList(t *testing.T) {
-	srv := NewServer("test", "1.0.0")
-	srv.RegisterTool(Tool{Name: "mytool", Description: "desc"}, func(ctx context.Context, args map[string]any) (string, error) {
-		return "ok", nil
-	})
-
-	req := makeRequest("tools/list", 1, nil)
-	resp := srv.HandleRequest(context.Background(), req)
-
-	result := resp.Result.(map[string]any)
-	tools := result["tools"].([]Tool)
-	if len(tools) != 1 {
-		t.Fatalf("expected 1 tool, got %d", len(tools))
-	}
-	if tools[0].Name != "mytool" {
-		t.Fatalf("expected tool name %q, got %q", "mytool", tools[0].Name)
-	}
-}
-
-func TestRegisterTool_ReplaceExisting(t *testing.T) {
-	srv := NewServer("test", "1.0.0")
-	srv.RegisterTool(Tool{Name: "mytool", Description: "first"}, func(ctx context.Context, args map[string]any) (string, error) {
-		return "first", nil
-	})
-	srv.RegisterTool(Tool{Name: "mytool", Description: "second"}, func(ctx context.Context, args map[string]any) (string, error) {
-		return "second", nil
-	})
-
-	// Call the tool to verify second handler is used
-	req := makeRequest("tools/call", 1, map[string]any{
-		"name":      "mytool",
-		"arguments": map[string]any{},
-	})
-	resp := srv.HandleRequest(context.Background(), req)
-	if resp.Error != nil {
-		t.Fatalf("unexpected error: %v", resp.Error)
-	}
-
-	result := resp.Result.(map[string]any)
-	content := result["content"].([]map[string]any)
-	if content[0]["text"] != "second" {
-		t.Fatalf("expected %q, got %v", "second", content[0]["text"])
-	}
-}
-
-func TestUnregisterTool_RemovedFromList(t *testing.T) {
-	srv := NewServer("test", "1.0.0")
-	srv.RegisterTool(Tool{Name: "mytool", Description: "desc"}, func(ctx context.Context, args map[string]any) (string, error) {
-		return "ok", nil
-	})
-
-	removed := srv.UnregisterTool("mytool")
-	if !removed {
-		t.Fatal("expected UnregisterTool to return true")
-	}
-
-	req := makeRequest("tools/list", 1, nil)
-	resp := srv.HandleRequest(context.Background(), req)
-
-	result := resp.Result.(map[string]any)
-	tools := result["tools"].([]Tool)
-	if len(tools) != 0 {
-		t.Fatalf("expected 0 tools after unregister, got %d", len(tools))
-	}
-}
-
-func TestUnregisterTool_NonExistent_ReturnsFalse(t *testing.T) {
-	srv := NewServer("test", "1.0.0")
-	removed := srv.UnregisterTool("nonexistent")
-	if removed {
-		t.Fatal("expected UnregisterTool to return false for non-existent tool")
-	}
-}
-
-func TestSetNotifyFn_CalledOnRegister(t *testing.T) {
-	srv := NewServer("test", "1.0.0")
-	var calledMethod string
-	srv.SetNotifyFn(func(method string, params any) {
-		calledMethod = method
-	})
-
-	srv.RegisterTool(Tool{Name: "t", Description: "d"}, func(ctx context.Context, args map[string]any) (string, error) {
-		return "", nil
-	})
-
-	if calledMethod != "notifications/tools/list_changed" {
-		t.Fatalf("expected notification method %q, got %q", "notifications/tools/list_changed", calledMethod)
-	}
-}
-
-func TestSetNotifyFn_CalledOnUnregister(t *testing.T) {
-	srv := NewServer("test", "1.0.0")
-	srv.RegisterTool(Tool{Name: "t", Description: "d"}, func(ctx context.Context, args map[string]any) (string, error) {
-		return "", nil
-	})
-
-	var calledMethod string
-	srv.SetNotifyFn(func(method string, params any) {
-		calledMethod = method
-	})
-
-	srv.UnregisterTool("t")
-
-	if calledMethod != "notifications/tools/list_changed" {
-		t.Fatalf("expected notification method %q, got %q", "notifications/tools/list_changed", calledMethod)
-	}
-}
-
-func TestSetNotifyFn_NotCalledWhenUnregisterMiss(t *testing.T) {
-	srv := NewServer("test", "1.0.0")
-	called := false
-	srv.SetNotifyFn(func(method string, params any) {
-		called = true
-	})
-
-	srv.UnregisterTool("nonexistent")
-
-	if called {
-		t.Fatal("expected notifyFn not to be called when unregistering non-existent tool")
-	}
+	return text.Text
 }

@@ -1,57 +1,19 @@
-// Package mcp implements a minimal Model Context Protocol (MCP) server
-// providing JSON-RPC 2.0 over stdio and streamable HTTP transports.
+// Package mcp exposes adb-link capabilities over the Model Context Protocol.
+//
+// The protocol and transports are provided by the official Go SDK; this package
+// keeps the tool registry and the adb-link specific glue (auth identity,
+// dynamic instructions, MCP Apps resources).
 package mcp
 
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"log/slog"
 	"sync"
-)
 
-// Protocol constants.
-const (
-	ProtocolVersion = "2024-11-05"
-	JSONRPCVersion  = "2.0"
-)
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
-// Request is a JSON-RPC 2.0 request envelope.
-type Request struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params,omitempty"`
-}
-
-// Response is a JSON-RPC 2.0 response envelope.
-type Response struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Result  any             `json:"result,omitempty"`
-	Error   *RPCError       `json:"error,omitempty"`
-}
-
-// Notification is a JSON-RPC 2.0 notification (no ID).
-type Notification struct {
-	JSONRPC string `json:"jsonrpc"`
-	Method  string `json:"method"`
-	Params  any    `json:"params,omitempty"`
-}
-
-// RPCError is a JSON-RPC error object.
-type RPCError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-	Data    any    `json:"data,omitempty"`
-}
-
-// Standard JSON-RPC error codes.
-const (
-	ErrCodeParse          = -32700
-	ErrCodeInvalidRequest = -32600
-	ErrCodeMethodNotFound = -32601
-	ErrCodeInvalidParams  = -32602
-	ErrCodeInternal       = -32603
+	"github.com/gnodux/adb-link/internal/models"
 )
 
 // Tool describes an MCP tool exposed to clients.
@@ -59,9 +21,18 @@ type Tool struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"inputSchema"`
+	// Meta is emitted as the tool's `_meta` field (e.g. MCP Apps UI binding).
+	Meta map[string]any `json:"_meta,omitempty"`
+	// AdminOnly tools are hidden from non-admin tools/list results, rejected
+	// in tools/call and excluded from initialize instructions.
+	AdminOnly bool `json:"-"`
+	// AppOnly tools are intended for MCP Apps bridge calls only and are
+	// excluded from initialize instructions.
+	AppOnly bool `json:"-"`
 }
 
-// ToolHandler is the function signature for tool execution.
+// ToolHandler is the function signature for tool execution. Handlers return
+// the JSON text payload that is sent as the tool result content.
 type ToolHandler func(ctx context.Context, args map[string]any) (string, error)
 
 // toolEntry pairs a tool definition with its handler.
@@ -70,22 +41,49 @@ type toolEntry struct {
 	handler ToolHandler
 }
 
-// Server is an MCP server with a tool registry.
+// Server is an MCP server with a tool registry backed by the official SDK.
 type Server struct {
-	mu       sync.RWMutex
-	name     string
-	version  string
-	tools    map[string]*toolEntry
-	notifyFn func(method string, params any)
+	mu      sync.RWMutex
+	name    string
+	version string
+	sdk     *sdkmcp.Server
+	tools   map[string]*toolEntry
+	metaFn  func() (name, instructions string)
+	adminFn func(userName string) bool
 }
+
+// UIExtension is the MCP Apps extension identifier.
+const UIExtension = "io.modelcontextprotocol/ui"
+
+// UIAppMIMEType is the MIME type required for MCP Apps HTML resources.
+const UIAppMIMEType = "text/html;profile=mcp-app"
 
 // NewServer creates a new MCP server.
 func NewServer(name, version string) *Server {
-	return &Server{
+	caps := &sdkmcp.ServerCapabilities{}
+	caps.AddExtension(UIExtension, map[string]any{
+		"mimeTypes": []string{UIAppMIMEType},
+	})
+	// Notifications/tools/list_changed must stay disabled: the HTTP transport
+	// answers POSTs with a single JSON object, and an in-request notification
+	// (e.g. register_tool) would otherwise turn the body into a JSON array.
+	caps.Tools = &sdkmcp.ToolCapabilities{ListChanged: false}
+	// UI resources are static, so no list_changed notifications are needed.
+	caps.Resources = &sdkmcp.ResourceCapabilities{ListChanged: false}
+
+	s := &Server{
 		name:    name,
 		version: version,
 		tools:   make(map[string]*toolEntry),
 	}
+	s.sdk = sdkmcp.NewServer(
+		&sdkmcp.Implementation{Name: name, Version: version},
+		&sdkmcp.ServerOptions{Capabilities: caps},
+	)
+	// The first middleware runs first: auth identity, then initialize metadata,
+	// then admin visibility/guard (which needs the identity in context).
+	s.sdk.AddReceivingMiddleware(s.authMiddleware, s.metaMiddleware, s.adminGuardMiddleware)
+	return s
 }
 
 // RegisterTool registers (or replaces) a tool.
@@ -93,7 +91,13 @@ func (s *Server) RegisterTool(tool Tool, handler ToolHandler) {
 	s.mu.Lock()
 	s.tools[tool.Name] = &toolEntry{tool: tool, handler: handler}
 	s.mu.Unlock()
-	s.notifyToolListChanged()
+
+	s.sdk.AddTool(&sdkmcp.Tool{
+		Name:        tool.Name,
+		Description: tool.Description,
+		InputSchema: normalizeInputSchema(tool.Name, tool.InputSchema),
+		Meta:        sdkmcp.Meta(tool.Meta),
+	}, s.makeSDKHandler(tool, handler))
 }
 
 // UnregisterTool removes a tool.
@@ -105,145 +109,204 @@ func (s *Server) UnregisterTool(name string) bool {
 	}
 	s.mu.Unlock()
 	if ok {
-		s.notifyToolListChanged()
+		s.sdk.RemoveTools(name)
 	}
 	return ok
 }
 
-// SetNotifyFn registers a notification callback to send messages back to clients.
-func (s *Server) SetNotifyFn(fn func(method string, params any)) {
+// SetMetaProvider registers a callback that supplies the server name and the
+// MCP initialize instructions. It is invoked per initialize/discover request
+// so that configuration hot-reloads reach new sessions.
+func (s *Server) SetMetaProvider(fn func() (name, instructions string)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.notifyFn = fn
+	s.metaFn = fn
 }
 
-func (s *Server) notifyToolListChanged() {
-	s.mu.RLock()
-	fn := s.notifyFn
-	s.mu.RUnlock()
-	if fn != nil {
-		fn("notifications/tools/list_changed", nil)
-	}
-}
-
-// NotifyToolListChanged sends a tools/list_changed notification.
-// Exported so the container can call it on config reload.
-func (s *Server) NotifyToolListChanged() {
-	s.notifyToolListChanged()
-}
-
-// HandleRequest dispatches a single JSON-RPC request.
-// Returns nil response for notifications.
-func (s *Server) HandleRequest(ctx context.Context, req *Request) *Response {
-	if req.JSONRPC != JSONRPCVersion {
-		return &Response{
-			JSONRPC: JSONRPCVersion,
-			ID:      req.ID,
-			Error:   &RPCError{Code: ErrCodeInvalidRequest, Message: "invalid jsonrpc version"},
+// makeSDKHandler adapts an adb-link tool handler to the SDK's low-level
+// handler contract while preserving the previous result shape:
+// JSON text content, isError for failures, and structuredContent for UI tools.
+func (s *Server) makeSDKHandler(tool Tool, handler ToolHandler) sdkmcp.ToolHandler {
+	return func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
+		args := make(map[string]any)
+		if req != nil && req.Params != nil && len(req.Params.Arguments) > 0 {
+			if err := json.Unmarshal(req.Params.Arguments, &args); err != nil {
+				return errorResult("invalid arguments: " + err.Error()), nil
+			}
 		}
-	}
 
-	switch req.Method {
-	case "initialize":
-		return s.handleInitialize(req)
-	case "initialized", "notifications/initialized":
-		return nil // notification; no response
-	case "ping":
-		return &Response{JSONRPC: JSONRPCVersion, ID: req.ID, Result: map[string]any{}}
-	case "tools/list":
-		return s.handleToolsList(req)
-	case "tools/call":
-		return s.handleToolsCall(ctx, req)
-	default:
-		// Notifications have no ID and no response.
-		if len(req.ID) == 0 {
-			return nil
+		out, err := handler(ctx, args)
+		if err != nil {
+			return errorResult("Error: " + err.Error()), nil
 		}
-		return &Response{
-			JSONRPC: JSONRPCVersion,
-			ID:      req.ID,
-			Error:   &RPCError{Code: ErrCodeMethodNotFound, Message: "method not found: " + req.Method},
+
+		res := &sdkmcp.CallToolResult{
+			Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: out}},
 		}
-	}
-}
-
-func (s *Server) handleInitialize(req *Request) *Response {
-	result := map[string]any{
-		"protocolVersion": ProtocolVersion,
-		"serverInfo": map[string]any{
-			"name":    s.name,
-			"version": s.version,
-		},
-		"capabilities": map[string]any{
-			"tools": map[string]any{
-				"listChanged": true,
-			},
-		},
-	}
-	return &Response{JSONRPC: JSONRPCVersion, ID: req.ID, Result: result}
-}
-
-func (s *Server) handleToolsList(req *Request) *Response {
-	s.mu.RLock()
-	tools := make([]Tool, 0, len(s.tools))
-	for _, e := range s.tools {
-		tools = append(tools, e.tool)
-	}
-	s.mu.RUnlock()
-	return &Response{
-		JSONRPC: JSONRPCVersion,
-		ID:      req.ID,
-		Result:  map[string]any{"tools": tools},
-	}
-}
-
-type toolsCallParams struct {
-	Name      string         `json:"name"`
-	Arguments map[string]any `json:"arguments"`
-}
-
-func (s *Server) handleToolsCall(ctx context.Context, req *Request) *Response {
-	var params toolsCallParams
-	if err := json.Unmarshal(req.Params, &params); err != nil {
-		return &Response{
-			JSONRPC: JSONRPCVersion,
-			ID:      req.ID,
-			Error:   &RPCError{Code: ErrCodeInvalidParams, Message: err.Error()},
+		// Only UI-rendering tools (resourceUri binding) emit structuredContent;
+		// visibility-only admin metadata must not change the result shape.
+		if uiResourceURI(tool.Meta) != "" {
+			var structured any
+			if json.Unmarshal([]byte(out), &structured) == nil {
+				res.StructuredContent = structured
+			}
 		}
+		return res, nil
 	}
-	s.mu.RLock()
-	entry, ok := s.tools[params.Name]
-	s.mu.RUnlock()
+}
+
+// uiResourceURI extracts the MCP Apps resource binding from tool metadata.
+func uiResourceURI(meta map[string]any) string {
+	ui, ok := meta["ui"].(map[string]any)
 	if !ok {
-		return &Response{
-			JSONRPC: JSONRPCVersion,
-			ID:      req.ID,
-			Error:   &RPCError{Code: ErrCodeMethodNotFound, Message: "tool not found: " + params.Name},
-		}
+		return ""
 	}
+	uri, _ := ui["resourceUri"].(string)
+	return uri
+}
 
-	output, err := entry.handler(ctx, params.Arguments)
-	if err != nil {
-		// MCP convention: return tool error inside content with isError=true
-		return &Response{
-			JSONRPC: JSONRPCVersion,
-			ID:      req.ID,
-			Result: map[string]any{
-				"content": []map[string]any{
-					{"type": "text", "text": fmt.Sprintf("Error: %s", err.Error())},
-				},
-				"isError": true,
-			},
+// SetAdminChecker wires the admin authorization predicate used by the
+// visibility middleware. When unset every caller is treated as non-admin.
+func (s *Server) SetAdminChecker(fn func(userName string) bool) {
+	s.mu.Lock()
+	s.adminFn = fn
+	s.mu.Unlock()
+}
+
+func (s *Server) isAdmin(userName string) bool {
+	s.mu.RLock()
+	fn := s.adminFn
+	s.mu.RUnlock()
+	return fn != nil && fn(userName)
+}
+
+func (s *Server) toolAdminOnly(name string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	e, ok := s.tools[name]
+	return ok && e.tool.AdminOnly
+}
+
+// adminGuardMiddleware hides AdminOnly tools from non-admin tools/list results
+// and rejects non-admin tools/call requests for them. The guard is server-side
+// enforcement; `_meta.ui.visibility` on the tools is the declarative layer for
+// spec-compliant Apps hosts.
+func (s *Server) adminGuardMiddleware(next sdkmcp.MethodHandler) sdkmcp.MethodHandler {
+	return func(ctx context.Context, method string, req sdkmcp.Request) (sdkmcp.Result, error) {
+		admin := s.isAdmin(models.AuthUserNameFromContext(ctx))
+		switch method {
+		case "tools/list":
+			res, err := next(ctx, method, req)
+			if err != nil {
+				return res, err
+			}
+			list, ok := res.(*sdkmcp.ListToolsResult)
+			if !ok {
+				return res, nil
+			}
+			// Results depend on the caller identity; never cache publicly.
+			list.CacheScope = "private"
+			if admin {
+				return list, nil
+			}
+			filtered := make([]*sdkmcp.Tool, 0, len(list.Tools))
+			for _, t := range list.Tools {
+				if t == nil || !s.toolAdminOnly(t.Name) {
+					filtered = append(filtered, t)
+				}
+			}
+			list.Tools = filtered
+			return list, nil
+		case "tools/call":
+			// Receiving middleware sees the raw (not yet unmarshaled) params.
+			name := ""
+			switch p := req.GetParams().(type) {
+			case *sdkmcp.CallToolParamsRaw:
+				if p != nil {
+					name = p.Name
+				}
+			case *sdkmcp.CallToolParams:
+				if p != nil {
+					name = p.Name
+				}
+			}
+			if name != "" && !admin && s.toolAdminOnly(name) {
+				return errorResult("Error: forbidden: admin privileges required"), nil
+			}
 		}
+		return next(ctx, method, req)
 	}
+}
 
-	return &Response{
-		JSONRPC: JSONRPCVersion,
-		ID:      req.ID,
-		Result: map[string]any{
-			"content": []map[string]any{
-				{"type": "text", "text": output},
-			},
-		},
+// normalizeInputSchema guarantees the object schema required by the SDK. A
+// missing or malformed schema would otherwise panic in Server.AddTool.
+func normalizeInputSchema(name string, schema map[string]any) map[string]any {
+	if schema == nil {
+		return map[string]any{"type": "object"}
+	}
+	if schema["type"] == "object" {
+		return schema
+	}
+	slog.Warn("tool input schema is not an object; using empty object schema", "tool", name)
+	return map[string]any{"type": "object"}
+}
+
+func errorResult(msg string) *sdkmcp.CallToolResult {
+	return &sdkmcp.CallToolResult{
+		IsError: true,
+		Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: msg}},
+	}
+}
+
+// authMiddleware applies the stdio identity fallback. HTTP requests already
+// carry the authenticated user in the context set by the API middleware.
+func (s *Server) authMiddleware(next sdkmcp.MethodHandler) sdkmcp.MethodHandler {
+	return func(ctx context.Context, method string, req sdkmcp.Request) (sdkmcp.Result, error) {
+		// GetExtra is nil only for stdio transports; an unauthenticated HTTP
+		// request has a non-nil Extra with an empty header.
+		if req.GetExtra() == nil && models.AuthUserNameFromContext(ctx) == "" {
+			ctx = models.WithAuthUser(ctx, &models.AuthUser{Name: "mcp_stdio_user"})
+		}
+		return next(ctx, method, req)
+	}
+}
+
+// metaMiddleware overrides the initialize/discover results with live server
+// metadata. It replaces ServerInfo instead of mutating it: the SDK reuses a
+// single *Implementation across sessions.
+func (s *Server) metaMiddleware(next sdkmcp.MethodHandler) sdkmcp.MethodHandler {
+	return func(ctx context.Context, method string, req sdkmcp.Request) (sdkmcp.Result, error) {
+		res, err := next(ctx, method, req)
+		if err != nil {
+			return res, err
+		}
+
+		s.mu.RLock()
+		fn := s.metaFn
+		s.mu.RUnlock()
+		if fn == nil {
+			return res, nil
+		}
+		name, instructions := fn()
+		if name == "" {
+			name = s.name
+		}
+
+		switch r := res.(type) {
+		case *sdkmcp.InitializeResult:
+			r.Instructions = instructions
+			r.ServerInfo = &sdkmcp.Implementation{Name: name, Version: s.version}
+		case *sdkmcp.DiscoverResult:
+			r.Instructions = instructions
+			// Clients on protocol 2026-07-28 read serverInfo from _meta
+			// instead of the initialize result.
+			meta := r.GetMeta()
+			if meta == nil {
+				meta = sdkmcp.Meta{}
+			}
+			meta[sdkmcp.MetaKeyServerInfo] = &sdkmcp.Implementation{Name: name, Version: s.version}
+			r.SetMeta(meta)
+		}
+		return res, nil
 	}
 }

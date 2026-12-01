@@ -1,0 +1,122 @@
+[
+  {
+    "name": "shop_mysql",
+    "type": "mysql",
+    "description": "电商订单与用户主库，支撑交易、会员与优惠券业务。",
+    "shadow": false,
+    "dialect": {
+      "sql_style": "mysql",
+      "identifier_quote": "`",
+      "string_quote": "'",
+      "limit_syntax": "LIMIT n",
+      "features": [
+        "views",
+        "explain",
+        "stored_procedures",
+        "json_functions",
+        "window_functions",
+        "cte"
+      ],
+      "notes": "MySQL 8.0 兼容语法，标识符使用反引号包裹；生产库查询请务必带 WHERE 条件。"
+    },
+    "server_info": {
+      "version": "8.0.36",
+      "sql_mode": "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION",
+      "timezone": "+08:00",
+      "extensions": [
+        "InnoDB",
+        "Performance Schema",
+        "JSON"
+      ]
+    }
+  },
+  {
+    "name": "analytics_pg",
+    "type": "postgresql",
+    "description": "数据仓库与报表分析集群，包含近 12 个月的订单明细。",
+    "shadow": false,
+    "dialect": {
+      "sql_style": "postgresql",
+      "identifier_quote": "\"",
+      "string_quote": "'",
+      "limit_syntax": "LIMIT n",
+      "features": [
+        "views",
+        "explain",
+        "cte",
+        "json_functions",
+        "window_functions",
+        "materialized_views",
+        "arrays",
+        "postgis"
+      ],
+      "notes": "PostgreSQL 16，支持 JSONB、窗口函数与物化视图；大表请优先使用索引列过滤。"
+    },
+    "server_info": {
+      "version": "16.2",
+      "timezone": "UTC",
+      "extensions": [
+        "pg_stat_statements",
+        "pgcrypto",
+        "postgis"
+      ]
+    }
+  },
+  {
+    "name": "logs_clickhouse",
+    "type": "clickhouse",
+    "description": "日志与埋点分析集群，保留 90 天原始事件，支持高吞吐聚合。",
+    "shadow": false,
+    "dialect": {
+      "sql_style": "clickhouse",
+      "identifier_quote": "`",
+      "string_quote": "'",
+      "limit_syntax": "LIMIT n",
+      "features": [
+        "views",
+        "explain",
+        "materialized_views",
+        "array_functions",
+        "window_functions"
+      ],
+      "notes": "ClickHouse 面向 OLAP，JOIN 能力有限，建议先按分区键 event_date 过滤。"
+    },
+    "server_info": {
+      "version": "24.3.2.23",
+      "timezone": "Asia/Shanghai",
+      "extensions": [
+        "ReplicatedMergeTree",
+        "MaterializedView"
+      ]
+    }
+  },
+  {
+    "name": "local_sqlite",
+    "type": "sqlite",
+    "description": "本地影子库，仅用于结构参考与离线演示，不承载线上流量。",
+    "shadow": true,
+    "dialect": {
+      "sql_style": "sqlite",
+      "identifier_quote": "\"",
+      "string_quote": "'",
+      "limit_syntax": "LIMIT n",
+      "features": [
+        "views",
+        "explain",
+        "cte",
+        "json_functions",
+        "window_functions",
+        "fts5"
+      ],
+      "notes": "SQLite 轻量级数据库，部分高级特性不支持；影子数据源禁止直接执行查询。"
+    },
+    "server_info": {
+      "version": "3.45.1",
+      "timezone": "UTC",
+      "extensions": [
+        "FTS5",
+        "JSON1"
+      ]
+    }
+  }
+]

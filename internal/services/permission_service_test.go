@@ -558,6 +558,84 @@ func TestCheckField_NoFieldPatterns(t *testing.T) {
 	}
 }
 
+// --- IsAdmin ---
+
+func TestIsAdmin_NoUsersConfigured(t *testing.T) {
+	ps := NewPermissionService(nil, nil)
+	if !ps.IsAdmin("") || !ps.IsAdmin("mcp_stdio_user") {
+		t.Error("no auth users: every identity should be admin")
+	}
+}
+
+func TestIsAdmin_Matrix(t *testing.T) {
+	disabled := false
+	ps := NewPermissionService(
+		map[string]*models.AuthUser{
+			"root":  {Name: "root", Group: "ops"},
+			"alice": {Name: "alice", Group: "analysts"},
+			"bob":   {Name: "bob", Group: "engineers"},
+		},
+		[]*models.PermissionConfig{
+			{Users: []string{"root"}, Admin: true},
+			{Groups: []string{"ops"}, Admin: true},
+			{Users: []string{"alice"}, Admin: true, Enable: &disabled},
+			{Groups: []string{"engineers"}, Admin: false, Rules: []models.PermissionRule{{Datasource: "*"}}},
+		},
+	)
+	cases := []struct {
+		user string
+		want bool
+	}{
+		{"root", true},
+		{"alice", false}, // admin doc disabled
+		{"bob", false},   // admin false
+		{"", false},      // identity required once users exist
+		{"unknown", false},
+	}
+	for _, tc := range cases {
+		if got := ps.IsAdmin(tc.user); got != tc.want {
+			t.Errorf("IsAdmin(%q) = %v, want %v", tc.user, got, tc.want)
+		}
+	}
+}
+
+func TestIsAdmin_GroupGrant(t *testing.T) {
+	ps := NewPermissionService(
+		map[string]*models.AuthUser{
+			"mcp_stdio_user": {Name: "mcp_stdio_user", Group: "mcp"},
+			"viewer":         {Name: "viewer", Group: "readers"},
+		},
+		[]*models.PermissionConfig{
+			{Groups: []string{"mcp"}, Admin: true, Tools: []string{"*"}},
+		},
+	)
+	if !ps.IsAdmin("mcp_stdio_user") {
+		t.Error("group grant should make stdio user admin")
+	}
+	if ps.IsAdmin("viewer") {
+		t.Error("viewer should not be admin")
+	}
+	if !ps.CheckTool("mcp_stdio_user", "list_datasources") {
+		t.Error("admin grant must not break regular tool permissions")
+	}
+}
+
+func TestIsAdmin_HotReload(t *testing.T) {
+	users := map[string]*models.AuthUser{"alice": {Name: "alice"}}
+	ps := NewPermissionService(users, nil)
+	if ps.IsAdmin("alice") {
+		t.Fatal("alice should not be admin without a grant")
+	}
+	ps.UpdateState(users, []*models.PermissionConfig{{Users: []string{"alice"}, Admin: true}})
+	if !ps.IsAdmin("alice") {
+		t.Error("alice should become admin after UpdateState")
+	}
+	ps.UpdateState(users, nil)
+	if ps.IsAdmin("alice") {
+		t.Error("alice should lose admin after grant removed")
+	}
+}
+
 func TestCheckDatabase_NoDatabaseInRule(t *testing.T) {
 	// Create a service with a rule that has no Databases specified
 	ps := NewPermissionService(

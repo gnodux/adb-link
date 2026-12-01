@@ -1,6 +1,9 @@
 kind: permission
 groups: ["admin"]
 enable: true
+# Grants datasource/tool management (MCP admin App + REST management
+# endpoints). Management tools never reach the model.
+admin: true
 rules:
   - datasource: "*"
     databases: ["*"]

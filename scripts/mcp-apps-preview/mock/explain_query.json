@@ -1,0 +1,180 @@
+{
+  "mysql": {
+    "database_type": "mysql",
+    "columns": [
+      {
+        "name": "EXPLAIN",
+        "type": "json"
+      }
+    ],
+    "rows": [
+      [
+        "{\"query_block\":{\"select_id\":1,\"cost_info\":{\"query_cost\":\"12845.60\"},\"ordering_operation\":{\"using_filesort\":true,\"using_temporary_table\":true,\"cost_info\":{\"sort_cost\":\"4821.10\"},\"nested_loop\":[{\"table\":{\"table_name\":\"orders\",\"access_type\":\"ALL\",\"possible_keys\":[\"idx_orders_user\",\"idx_orders_created\"],\"rows_examined_per_scan\":482113,\"rows_produced_per_join\":24105,\"filtered\":\"5.00\",\"cost_info\":{\"read_cost\":\"5120.40\",\"eval_cost\":\"2410.55\",\"prefix_cost\":\"7530.95\",\"data_read_per_join\":\"18M\"}}},{\"table\":{\"table_name\":\"users\",\"access_type\":\"eq_ref\",\"possible_keys\":[\"PRIMARY\"],\"key\":\"PRIMARY\",\"used_key_parts\":[\"id\"],\"rows_examined_per_scan\":1,\"rows_produced_per_join\":24105,\"filtered\":\"100.00\",\"cost_info\":{\"read_cost\":\"120.30\",\"eval_cost\":\"241.05\",\"prefix_cost\":\"7892.30\",\"data_read_per_join\":\"2M\"}}}]}}}"
+      ]
+    ],
+    "execution_time_ms": 6.8
+  },
+  "postgresql": {
+    "database_type": "postgresql",
+    "columns": [
+      {
+        "name": "QUERY PLAN",
+        "type": "json"
+      }
+    ],
+    "rows": [
+      [
+        "[{\"Plan\":{\"Node Type\":\"Sort\",\"Startup Cost\":100.5,\"Total Cost\":12845.6,\"Plan Rows\":48211,\"Actual Rows\":47000,\"Sort Key\":[\"o.created_at\"],\"Sort Method\":\"external merge  Disk: 4096kB\",\"Plans\":[{\"Node Type\":\"Hash Join\",\"Startup Cost\":50,\"Total Cost\":9000.2,\"Plan Rows\":48211,\"Actual Rows\":47000,\"Hash Cond\":\"(u.id = o.user_id)\",\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"orders\",\"Startup Cost\":0,\"Total Cost\":5200.4,\"Plan Rows\":482113,\"Actual Rows\":480000,\"Filter\":\"(status = 'paid'::text)\",\"Rows Removed by Filter\":430902,\"Plans\":[]},{\"Node Type\":\"Hash\",\"Startup Cost\":120.3,\"Total Cost\":120.3,\"Plan Rows\":1000,\"Actual Rows\":980,\"Plans\":[{\"Node Type\":\"Index Scan\",\"Relation Name\":\"users\",\"Index Name\":\"users_pkey\",\"Startup Cost\":0.3,\"Total Cost\":120.3,\"Plan Rows\":1000,\"Actual Rows\":980,\"Plans\":[]}]}]}]}}]"
+      ]
+    ],
+    "execution_time_ms": 4.2
+  },
+  "sqlite": {
+    "database_type": "sqlite",
+    "columns": [
+      {
+        "name": "id",
+        "type": "int"
+      },
+      {
+        "name": "parent",
+        "type": "int"
+      },
+      {
+        "name": "notused",
+        "type": "int"
+      },
+      {
+        "name": "detail",
+        "type": "text"
+      }
+    ],
+    "rows": [
+      [
+        1,
+        0,
+        0,
+        "SEARCH TABLE orders USING INDEX idx_orders_created (created_at>?)"
+      ],
+      [
+        2,
+        1,
+        0,
+        "USE TEMP B-TREE FOR ORDER BY"
+      ],
+      [
+        3,
+        0,
+        0,
+        "SCAN TABLE users"
+      ],
+      [
+        4,
+        3,
+        0,
+        "AUTOMATIC PARTIAL COVERING INDEX (id=?)"
+      ]
+    ],
+    "execution_time_ms": 1.3
+  },
+  "clickhouse": {
+    "database_type": "clickhouse",
+    "columns": [
+      {
+        "name": "explain",
+        "type": "String"
+      }
+    ],
+    "rows": [
+      [
+        "Expression ((Projection + Before ORDER BY))\n  Sorting\n    Prefix sort description: (o.created_at)\n  Aggregating\n    Expression (Before GROUP BY)\n      ReadFromMergeTree (default.orders)\n      Indexes:\n        PrimaryKey\n          Keys: event_date\n        MinMax\n          Condition: created_at\n        Partition\n          Keys: toYYYYMM(created_at)\n      Full scan"
+      ]
+    ],
+    "execution_time_ms": 2.7
+  },
+  "tidb": {
+    "database_type": "tidb",
+    "columns": [
+      {
+        "name": "id",
+        "type": "varchar"
+      },
+      {
+        "name": "estRows",
+        "type": "varchar"
+      },
+      {
+        "name": "task",
+        "type": "varchar"
+      },
+      {
+        "name": "access object",
+        "type": "varchar"
+      },
+      {
+        "name": "operator info",
+        "type": "varchar"
+      }
+    ],
+    "rows": [
+      [
+        "Sort_5",
+        "48211",
+        "root",
+        "",
+        "N/A"
+      ],
+      [
+        "HashJoin_10",
+        "48211",
+        "root",
+        "",
+        "inner join, equal:[eq(shop.orders.user_id, shop.users.id)]"
+      ],
+      [
+        "TableFullScan_9",
+        "482113",
+        "cop[tikv]",
+        "table:orders",
+        "keep order:false, stats:pseudo"
+      ],
+      [
+        "TableReader_12",
+        "48211",
+        "cop[tikv]",
+        "data:TableFullScan_9",
+        ""
+      ],
+      [
+        "IndexLookUp_8",
+        "1000",
+        "root",
+        "",
+        ""
+      ],
+      [
+        "TableFullScan_7",
+        "1000",
+        "cop[tikv]",
+        "table:users",
+        "keep order:false"
+      ]
+    ],
+    "execution_time_ms": 3.9
+  },
+  "mssql": {
+    "database_type": "mssql",
+    "columns": [
+      {
+        "name": "ShowPlanXML",
+        "type": "xml"
+      }
+    ],
+    "rows": [
+      [
+        "<?xml version=\"1.0\" encoding=\"utf-16\"?>\n<ShowPlanXML xmlns=\"http://schemas.microsoft.com/sqlserver/2004/07/showplan\" Version=\"1.539\">\n  <BatchSequence><Batch><Statements>\n    <StmtSimple StatementText=\"SELECT o.id, o.amount, u.name FROM orders o JOIN users u ON u.id = o.user_id\" StatementId=\"1\">\n      <QueryPlan DegreeOfParallelism=\"1\" CachedPlanSize=\"64\">\n        <RelOp NodeId=\"0\" PhysicalOp=\"Sort\" LogicalOp=\"Sort\" EstimateRows=\"48211\" EstimateIO=\"0.012\" EstimateCPU=\"0.005\">\n          <RunTimeInformation><RunTimeCountersPerThread Thread=\"0\" ActualRows=\"47000\" /></RunTimeInformation>\n          <Sort Distinct=\"false\"><OrderBy><OrderByColumn Ascending=\"true\"><ColumnReference Table=\"[shop].[dbo].[orders]\" Column=\"created_at\" /></OrderByColumn></OrderBy></Sort>\n          <RelOp NodeId=\"1\" PhysicalOp=\"Hash Match\" LogicalOp=\"Inner Join\" EstimateRows=\"48211\" EstimateIO=\"15.2\" EstimateCPU=\"2.4\">\n            <Hash><HashKeysBuild><ColumnReference Table=\"[shop].[dbo].[users]\" Column=\"id\" /></HashKeysBuild></Hash>\n            <RelOp NodeId=\"2\" PhysicalOp=\"Table Scan\" LogicalOp=\"Table Scan\" EstimateRows=\"482113\" EstimateIO=\"12.5\" EstimateCPU=\"1.2\">\n              <Object Database=\"[shop]\" Schema=\"[dbo]\" Table=\"[orders]\" />\n            </RelOp>\n            <RelOp NodeId=\"3\" PhysicalOp=\"Clustered Index Scan\" LogicalOp=\"Clustered Index Scan\" EstimateRows=\"1000\" EstimateIO=\"9.4\" EstimateCPU=\"0.9\">\n              <Object Database=\"[shop]\" Schema=\"[dbo]\" Table=\"[users]\" Index=\"[PK_users]\" />\n            </RelOp>\n          </RelOp>\n        </RelOp>\n      </QueryPlan>\n    </StmtSimple>\n  </Statements></Batch></BatchSequence>\n</ShowPlanXML>"
+      ]
+    ],
+    "execution_time_ms": 5.1
+  }
+}

@@ -189,6 +189,17 @@ Retrieve the result of a completed async query.
 
 ---
 
+## Management tools (admin, app-only)
+
+Management tools never reach the model. They are marked
+`_meta.ui.visibility: ["app"]`, omitted from `tools/list` for non-admins and
+from the initialize instructions, and `tools/call` is rejected with
+`forbidden: admin privileges required` unless the caller holds an admin grant
+(`admin: true` on a permission document). Administrators normally use them
+through the `open_datasource_admin` MCP App, whose HTML form submits passwords
+over the bridge so credentials never pass through the model. The REST
+management endpoints enforce the same admin check.
+
 ### register_tool
 
 Register a dynamic query tool at runtime.
@@ -197,12 +208,12 @@ Register a dynamic query tool at runtime.
 
 | Name | Type | Required | Description |
 |------|------|----------|-------------|
-| `name` | string | Yes | Tool name |
+| `name` | string | Yes | Tool name (letters, digits, `.`, `_`, `-`) |
 | `description` | string | Yes | Tool description |
-| `datasource` | string | Yes | Target datasource |
-| `database` | string | Yes | Target database |
-| `sql` | string | Yes | SQL template with `:param` placeholders |
-| `parameters` | array | Yes | Parameter definitions |
+| `datasource` | string | Yes | Target datasource (must exist) |
+| `database` | string | No | Target database |
+| `template` | string | Yes | SQL/DSL template with `:param` placeholders |
+| `input_schema` | object | Yes | JSON Schema object describing the input |
 
 ---
 
@@ -214,39 +225,59 @@ Remove a dynamic tool.
 
 | Name | Type | Required | Description |
 |------|------|----------|-------------|
-| `tool_name` | string | Yes | Tool name to remove |
+| `name` | string | Yes | Tool name to remove |
 
 ---
 
 ### register_datasource
 
-Register a new datasource at runtime with connection validation.
+Validate, register, and persist a datasource. The config file is written
+atomically with `0600` permissions; validation errors are redacted before
+they are returned.
 
 **Arguments:**
 
 | Name | Type | Required | Description |
 |------|------|----------|-------------|
-| `name` | string | Yes | Datasource name |
+| `name` | string | Yes | Datasource name (letters, digits, `.`, `_`, `-`) |
 | `type` | string | Yes | Database type |
-| `connection` | object | Yes | Connection details |
+| `connection` | object | Yes | Connection details (`host`, `port`, `username`, `password`, `default_database`, `path`) |
+| `description` | string | No | Description |
+| `options` | object | No | Extra options (pool size, timeouts, ...) |
 
 ---
 
 ### unregister_datasource
 
-Remove a datasource at runtime.
+Remove a datasource at runtime, closing cached connections and deleting its
+config file.
 
 **Arguments:**
 
 | Name | Type | Required | Description |
 |------|------|----------|-------------|
-| `datasource_name` | string | Yes | Datasource name to remove |
+| `name` | string | Yes | Datasource name to remove |
+
+---
+
+### list_datasources_admin / list_tools_admin
+
+Admin-only, app-only listings used by the admin console. Datasource entries
+are returned with passwords and sensitive option values masked as `***`.
+
+---
+
+### open_datasource_admin
+
+Model-visible entry point for administrators. It is bound to
+`ui://adb-link/admin.html`; calling it returns the admin console resource
+reference. Non-admins get `forbidden` both in `tools/list` and `tools/call`.
 
 ---
 
 ## Dynamic Tools
 
-Any tool registered via `register_tool` (API or MCP) becomes immediately available as a new MCP tool. Dynamic tools appear in `tools/list` and can be called like built-in tools.
+Any tool registered via `register_tool` (API or MCP) becomes immediately available as a new MCP tool. Dynamic tools appear in `tools/list` and can be called like built-in tools. Management tools (`register_*`, `unregister_*`, `list_*_admin`) are the exception: they stay app-only and admin-gated.
 
 Example -- register and call a custom tool:
 
@@ -261,10 +292,12 @@ Example -- register and call a custom tool:
       "description": "Get active users from the last N days",
       "datasource": "my-postgres",
       "database": "mydb",
-      "sql": "SELECT * FROM users WHERE last_active > NOW() - INTERVAL ':days days'",
-      "parameters": [
-        {"name": "days", "type": "integer", "required": true, "description": "Number of days"}
-      ]
+      "template": "SELECT * FROM users WHERE last_active > NOW() - INTERVAL ':days days'",
+      "input_schema": {
+        "type": "object",
+        "properties": {"days": {"type": "integer", "description": "Number of days"}},
+        "required": ["days"]
+      }
     }
   }
 }

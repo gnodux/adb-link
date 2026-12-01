@@ -173,6 +173,14 @@ ADB-Link 实现了 [Model Context Protocol (MCP)](https://modelcontextprotocol.i
 
 ---
 
+## 管理工具（仅管理员、仅 App）
+
+管理工具不会进入模型：带 `_meta.ui.visibility: ["app"]`，非管理员的
+`tools/list` 与 initialize instructions 都不包含它们；非管理员 `tools/call`
+直接返回 `forbidden: admin privileges required`。判定依据是权限文档上的
+`admin: true`。管理员通过 `open_datasource_admin` 打开管理 App，表单经
+bridge 提交密码，凭据不经过模型。REST 管理端点执行同样的管理员校验。
+
 ### register_tool
 
 运行时注册动态查询工具。
@@ -181,12 +189,12 @@ ADB-Link 实现了 [Model Context Protocol (MCP)](https://modelcontextprotocol.i
 
 | 名称 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `name` | string | 是 | 工具名称 |
+| `name` | string | 是 | 工具名称（字母、数字、`.`、`_`、`-`） |
 | `description` | string | 是 | 工具描述 |
-| `datasource` | string | 是 | 目标数据源 |
-| `database` | string | 是 | 目标数据库 |
-| `sql` | string | 是 | SQL 模板（使用 `:param` 占位符） |
-| `parameters` | array | 是 | 参数定义 |
+| `datasource` | string | 是 | 目标数据源（必须存在） |
+| `database` | string | 否 | 目标数据库 |
+| `template` | string | 是 | SQL 模板（使用 `:param` 占位符） |
+| `input_schema` | object | 是 | 描述入参的 JSON Schema 对象 |
 
 ---
 
@@ -198,39 +206,55 @@ ADB-Link 实现了 [Model Context Protocol (MCP)](https://modelcontextprotocol.i
 
 | 名称 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `tool_name` | string | 是 | 要移除的工具名 |
+| `name` | string | 是 | 要移除的工具名 |
 
 ---
 
 ### register_datasource
 
-运行时注册新数据源（带连接验证）。
+校验、注册并持久化数据源。配置文件原子写入、权限 `0600`；校验错误返回前会脱敏。
 
 **参数：**
 
 | 名称 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `name` | string | 是 | 数据源名称 |
+| `name` | string | 是 | 数据源名称（字母、数字、`.`、`_`、`-`） |
 | `type` | string | 是 | 数据库类型 |
-| `connection` | object | 是 | 连接详情 |
+| `connection` | object | 是 | 连接详情（`host`、`port`、`username`、`password`、`default_database`、`path`） |
+| `description` | string | 否 | 描述 |
+| `options` | object | 否 | 额外选项（连接池、超时等） |
 
 ---
 
 ### unregister_datasource
 
-运行时移除数据源。
+运行时移除数据源，关闭缓存连接并删除配置文件。
 
 **参数：**
 
 | 名称 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `datasource_name` | string | 是 | 要移除的数据源名 |
+| `name` | string | 是 | 要移除的数据源名 |
+
+---
+
+### list_datasources_admin / list_tools_admin
+
+管理员专用、仅 App 的列表接口，供管理控制台使用。数据源中的密码与敏感
+option 值以 `***` 返回。
+
+---
+
+### open_datasource_admin
+
+管理员可见的入口工具，绑定 `ui://adb-link/admin.html`；调用后返回管理控制台
+资源引用。非管理员在 `tools/list` 与 `tools/call` 两处都会被拒绝。
 
 ---
 
 ## 动态工具
 
-通过 `register_tool`（API 或 MCP）注册的工具立即可用。动态工具出现在 `tools/list` 中，调用方式与内置工具一致。
+通过 `register_tool`（API 或 MCP）注册的工具立即可用。动态工具出现在 `tools/list` 中，调用方式与内置工具一致。管理工具（`register_*`、`unregister_*`、`list_*_admin`）例外：始终仅 App 可用且需要管理员。
 
 示例 -- 注册并调用自定义工具：
 
@@ -245,10 +269,12 @@ ADB-Link 实现了 [Model Context Protocol (MCP)](https://modelcontextprotocol.i
       "description": "获取最近 N 天活跃用户",
       "datasource": "my-postgres",
       "database": "mydb",
-      "sql": "SELECT * FROM users WHERE last_active > NOW() - INTERVAL ':days days'",
-      "parameters": [
-        {"name": "days", "type": "integer", "required": true, "description": "天数"}
-      ]
+      "template": "SELECT * FROM users WHERE last_active > NOW() - INTERVAL ':days days'",
+      "input_schema": {
+        "type": "object",
+        "properties": {"days": {"type": "integer", "description": "天数"}},
+        "required": ["days"]
+      }
     }
   }
 }

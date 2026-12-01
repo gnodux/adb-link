@@ -1,0 +1,17 @@
+.git
+.github
+bin/
+data/
+logs/
+conf/
+.env
+.env.*
+deploy/
+docs/
+skills/
+tests/
+coverage.*
+*.md
+.qoder/
+.codegraph/
+.claude/

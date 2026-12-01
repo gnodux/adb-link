@@ -48,12 +48,32 @@ For non-interactive use, pass `--mode cli`, `--mode remote --url <url>`, or `--m
 | `submit_async_query` | Submit long-running query, returns query_id |
 | `get_async_query_status` | Check async query status |
 | `get_async_query_result` | Retrieve completed async query result |
-| `register_datasource` | Dynamically add a new datasource (validated before persisting) |
-| `unregister_datasource` | Remove a datasource and close connections |
-| `register_tool` | Create a parameterized query tool (SQL template + JSON Schema) |
-| `unregister_tool` | Remove a custom tool |
 
 For full parameter details and return shapes, see `references/mcp-tools.md`.
+
+### Management tools (admin, app-only)
+
+Datasource and tool management never reaches the model. These tools are marked
+`_meta.ui.visibility: ["app"]`, hidden from non-admin `tools/list` and from the
+initialize instructions, and rejected on `tools/call` unless the caller holds an
+admin grant (`admin: true` on a permission document):
+
+| Tool | Description |
+|------|-------------|
+| `register_datasource` | Add a datasource (validated before persisting, file `0600`) |
+| `unregister_datasource` | Remove a datasource, close connections, delete config file |
+| `register_tool` | Create a parameterized query tool (SQL template + JSON Schema) |
+| `unregister_tool` | Remove a custom tool |
+| `list_datasources_admin` | List datasources for the admin console, secrets masked as `***` |
+| `list_tools_admin` | List tools for the admin console |
+| `open_datasource_admin` | Admin entry point; returns the admin console app |
+
+Administrators use `open_datasource_admin` to render the admin console
+(`ui://adb-link/admin.html`) and submit forms over the MCP Apps bridge, so
+passwords are typed into the app and never pass through the model. Without any
+`users` config every identity (including `mcp_stdio_user`) is admin; once users
+are configured, grant `admin: true` to the admin user or group. REST management
+endpoints enforce the same check.
 
 ## Typical Workflow
 

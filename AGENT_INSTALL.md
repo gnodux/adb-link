@@ -217,8 +217,12 @@ Once installed, adb-link exposes these tools:
 | `execute_query` | Execute SQL/DSL queries |
 | `explain_query` | Get SQL execution plan |
 | `submit_async_query` | Submit long-running query |
-| `register_datasource` | Add a new database connection |
-| `register_tool` | Create parameterized query tools |
+
+Datasource/tool management (`register_datasource`, `unregister_datasource`,
+`register_tool`, `unregister_tool`, plus the admin listings) is admin-only and
+app-only: hidden from non-admin `tools/list` and from the model, executed through
+the admin console app (`open_datasource_admin`) or the REST endpoints. Grant
+`admin: true` on a permission document once `users` are configured.
 
 ---
 

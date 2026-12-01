@@ -326,9 +326,14 @@ func (a *AuthUser) IsEnabled() bool {
 }
 
 // AuthAPIConfig holds a list of authorized API users.
+//
+// A users document may also carry an optional "server" block describing this
+// MCP server instance (name, environment, role, ...). That metadata is surfaced
+// through the MCP initialize instructions.
 type AuthAPIConfig struct {
-	Kind  string     `json:"kind" yaml:"kind"`
-	Users []AuthUser `json:"users" yaml:"users"`
+	Kind   string      `json:"kind" yaml:"kind"`
+	Server *ServerMeta `json:"server,omitempty" yaml:"server,omitempty"`
+	Users  []AuthUser  `json:"users" yaml:"users"`
 }
 
 // PermissionRule defines access to a datasource with glob pattern support.
@@ -341,12 +346,15 @@ type PermissionRule struct {
 
 // PermissionConfig defines permissions for users/groups.
 type PermissionConfig struct {
-	Kind   string           `json:"kind" yaml:"kind"`
-	Users  []string         `json:"users,omitempty" yaml:"users,omitempty"`
-	Groups []string         `json:"groups,omitempty" yaml:"groups,omitempty"`
-	Enable *bool            `json:"enable,omitempty" yaml:"enable,omitempty"`
-	Rules  []PermissionRule `json:"rules,omitempty" yaml:"rules,omitempty"`
-	Tools  []string         `json:"tools,omitempty" yaml:"tools,omitempty"`
+	Kind   string   `json:"kind" yaml:"kind"`
+	Users  []string `json:"users,omitempty" yaml:"users,omitempty"`
+	Groups []string `json:"groups,omitempty" yaml:"groups,omitempty"`
+	Enable *bool    `json:"enable,omitempty" yaml:"enable,omitempty"`
+	// Admin grants management capabilities (datasource/tool
+	// registration, secret handling) to the matched users or groups.
+	Admin bool             `json:"admin,omitempty" yaml:"admin,omitempty"`
+	Rules []PermissionRule `json:"rules,omitempty" yaml:"rules,omitempty"`
+	Tools []string         `json:"tools,omitempty" yaml:"tools,omitempty"`
 }
 
 // IsEnabled returns whether the permission config is enabled.

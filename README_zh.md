@@ -327,9 +327,18 @@ adb-link run-all  # MCP 服务在 /mcp 端点
 - `explain_query` — 执行计划
 - `submit_async_query` — 异步查询
 - `get_async_query_status` / `get_async_query_result` — 轮询异步结果
+- *任何动态注册的工具*
+
+管理工具**仅管理员、仅 App** 可见（不进模型）：
+
+- `open_datasource_admin` — 打开管理控制台（绑定 `ui://adb-link/admin.html`）
+- `list_datasources_admin` / `list_tools_admin` — 管理员列表，敏感值已脱敏
 - `register_tool` / `unregister_tool` — 动态工具管理
 - `register_datasource` / `unregister_datasource` — 动态数据源管理
-- *任何动态注册的工具*
+
+管理员身份需要在权限文档上配置 `admin: true` 并精确匹配用户或组。完全未配置
+users 时所有身份都是管理员；REST 管理端点执行同样的校验，非管理员返回 `403`。
+管理 App 见 [docs/zh/mcp-apps.md](docs/zh/mcp-apps.md)。
 
 ### 配置文件
 

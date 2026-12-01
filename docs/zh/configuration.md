@@ -115,6 +115,7 @@ users:
 kind: permission
 groups: ["admin"]
 enable: true
+admin: true
 rules:
   - datasource: "*"
     databases: ["*"]
@@ -127,8 +128,9 @@ tools: ["*"]
 
 | 字段 | 说明 |
 |------|------|
-| `groups` | 此权限适用的组列表 |
+| `groups` / `users` | 此权限适用的组或用户（精确名称） |
 | `enable` | 此权限集是否启用 |
+| `admin` | 授予管理能力（数据源/工具注册、凭据处理、REST 管理端点），默认 `false` |
 | `rules` | 访问规则列表 |
 | `rules[].datasource` | 数据源 Glob 模式 |
 | `rules[].databases` | 数据库 Glob 模式 |
@@ -137,6 +139,14 @@ tools: ["*"]
 | `tools` | 工具 Glob 模式 |
 
 Glob 模式支持 `*`（匹配任意）和精确名称。
+
+### 管理员语义
+
+`admin: true` 采用精确匹配：用户名出现在 `users`，或用户非空 `group` 出现在
+`groups` 中才生效。它**不**隐含数据源权限，`rules` 与 `tools` 仍然独立生效。
+完全未配置 `users` 时所有身份（包括 stdio 的 `mcp_stdio_user`）都是管理员，
+便于本地开箱即用；一旦存在用户，没有匹配授权就 fail closed。该标志随权限文件
+热加载。
 
 ---
 

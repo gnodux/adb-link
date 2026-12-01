@@ -52,14 +52,7 @@ func (h *Handlers) DatasourceDetail(w http.ResponseWriter, r *http.Request) {
 		WriteErrorStatus(w, http.StatusNotFound, err.Error())
 		return
 	}
-	// Mask password
-	masked := *cfg
-	conn := masked.Connection
-	if conn.Password != "" {
-		conn.Password = "***"
-	}
-	masked.Connection = conn
-	WriteOK(w, masked)
+	WriteOK(w, services.SanitizeDatasourceConfig(*cfg))
 }
 
 func (h *Handlers) DatasourceTest(w http.ResponseWriter, r *http.Request) {
@@ -75,34 +68,13 @@ func (h *Handlers) DatasourceTest(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if services.IsNonSQLType(cfg.Type) {
-		client, _, err := h.Container.ConnectionService.GetNonSQLClient(req.Name)
-		if err != nil {
-			WriteJSON(w, http.StatusOK, models.APIResponse{
-				Success: false, Data: map[string]bool{"connected": false}, Error: err.Error(),
-			})
-			return
-		}
-		if err := client.Ping(r.Context()); err != nil {
-			WriteJSON(w, http.StatusOK, models.APIResponse{
-				Success: false, Data: map[string]bool{"connected": false}, Error: err.Error(),
-			})
-			return
-		}
-	} else {
-		db, _, err := h.Container.ConnectionService.GetSQLDB(req.Name, "")
-		if err != nil {
-			WriteJSON(w, http.StatusOK, models.APIResponse{
-				Success: false, Data: map[string]bool{"connected": false}, Error: err.Error(),
-			})
-			return
-		}
-		if err := db.PingContext(r.Context()); err != nil {
-			WriteJSON(w, http.StatusOK, models.APIResponse{
-				Success: false, Data: map[string]bool{"connected": false}, Error: err.Error(),
-			})
-			return
-		}
+	if err := h.Container.ConnectionService.ValidateDatasource(r.Context(), cfg); err != nil {
+		secrets := append([]string{cfg.Connection.Password}, services.SensitiveOptionValues(cfg.Options)...)
+		WriteJSON(w, http.StatusOK, models.APIResponse{
+			Success: false, Data: map[string]bool{"connected": false},
+			Error: services.RedactSecrets(err, secrets...),
+		})
+		return
 	}
 	WriteOK(w, map[string]bool{"connected": true})
 }
@@ -474,25 +446,6 @@ func (h *Handlers) RegisterTool(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, err.Error())
 		return
 	}
-	if _, err := h.Container.ConfigService.GetTool(req.Name); err == nil {
-		WriteErrorStatus(w, http.StatusConflict,
-			"Tool '"+req.Name+"' already exists. Use /tool/unregister first.")
-		return
-	}
-	if _, err := h.Container.ConfigService.GetDatasource(req.Datasource); err != nil {
-		WriteErrorStatus(w, http.StatusNotFound,
-			"Datasource '"+req.Datasource+"' not found")
-		return
-	}
-	// Validate input_schema is a valid JSON object
-	if len(req.InputSchema) > 0 {
-		var schemaMap map[string]any
-		if err := json.Unmarshal(req.InputSchema, &schemaMap); err != nil {
-			WriteErrorStatus(w, http.StatusBadRequest,
-				"Invalid input_schema: "+err.Error())
-			return
-		}
-	}
 	tool := &models.ToolConfig{
 		Kind:        "tool",
 		Name:        req.Name,
@@ -502,15 +455,11 @@ func (h *Handlers) RegisterTool(w http.ResponseWriter, r *http.Request) {
 		Template:    req.Template,
 		InputSchema: req.InputSchema,
 	}
-	h.Container.ConfigService.RegisterTool(tool)
-	filePath, err := h.Container.ConfigService.PersistTool(tool)
+	filePath, err := h.Container.AdminService.RegisterTool(r.Context(), tool)
 	if err != nil {
-		WriteErrorStatus(w, http.StatusInternalServerError, err.Error())
+		writeAdminError(w, err)
 		return
 	}
-	user := UserNameFromRequest(r)
-	services.AuditLog().Printf("user=%s | action=register_tool | tool=%s | datasource=%s",
-		user, req.Name, req.Datasource)
 	WriteOK(w, map[string]string{"name": req.Name, "persisted_to": filePath})
 }
 
@@ -520,14 +469,10 @@ func (h *Handlers) UnregisterTool(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, err.Error())
 		return
 	}
-	if _, err := h.Container.ConfigService.GetTool(req.Name); err != nil {
-		WriteErrorStatus(w, http.StatusNotFound, "Tool '"+req.Name+"' not found")
+	if err := h.Container.AdminService.UnregisterTool(r.Context(), req.Name); err != nil {
+		writeAdminError(w, err)
 		return
 	}
-	h.Container.ConfigService.UnregisterTool(req.Name)
-	h.Container.ConfigService.RemoveToolFile(req.Name)
-	user := UserNameFromRequest(r)
-	services.AuditLog().Printf("user=%s | action=unregister_tool | tool=%s", user, req.Name)
 	WriteOK(w, map[string]string{"name": req.Name})
 }
 
@@ -551,15 +496,6 @@ func (h *Handlers) RegisterDatasource(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, err.Error())
 		return
 	}
-	if req.Name == "" {
-		WriteErrorStatus(w, http.StatusBadRequest, "name is required")
-		return
-	}
-	if _, err := h.Container.ConfigService.GetDatasource(req.Name); err == nil {
-		WriteErrorStatus(w, http.StatusConflict,
-			"Datasource '"+req.Name+"' already exists. Use /datasources/unregister first.")
-		return
-	}
 	cfg := &models.DatasourceConfig{
 		Kind:        "datasource",
 		Name:        req.Name,
@@ -568,52 +504,11 @@ func (h *Handlers) RegisterDatasource(w http.ResponseWriter, r *http.Request) {
 		Connection:  req.Connection,
 		Options:     req.Options,
 	}
-	// Register to snapshot first so ConnectionService can resolve it.
-	h.Container.ConfigService.RegisterDatasource(cfg)
-
-	// Validate connection.
-	if services.IsNonSQLType(cfg.Type) {
-		client, _, err := h.Container.ConnectionService.GetNonSQLClient(req.Name)
-		if err != nil {
-			h.Container.ConfigService.UnregisterDatasource(req.Name)
-			WriteErrorStatus(w, http.StatusBadRequest,
-				"Connection validation failed: "+err.Error())
-			return
-		}
-		if err := client.Ping(r.Context()); err != nil {
-			h.Container.ConfigService.UnregisterDatasource(req.Name)
-			h.Container.ConnectionService.Invalidate(req.Name)
-			WriteErrorStatus(w, http.StatusBadRequest,
-				"Connection validation failed: "+err.Error())
-			return
-		}
-	} else {
-		db, _, err := h.Container.ConnectionService.GetSQLDB(req.Name, "")
-		if err != nil {
-			h.Container.ConfigService.UnregisterDatasource(req.Name)
-			WriteErrorStatus(w, http.StatusBadRequest,
-				"Connection validation failed: "+err.Error())
-			return
-		}
-		if err := db.PingContext(r.Context()); err != nil {
-			h.Container.ConfigService.UnregisterDatasource(req.Name)
-			h.Container.ConnectionService.Invalidate(req.Name)
-			WriteErrorStatus(w, http.StatusBadRequest,
-				"Connection validation failed: "+err.Error())
-			return
-		}
-	}
-	// Release the validation connection; it will be re-opened on first use.
-	h.Container.ConnectionService.Invalidate(req.Name)
-
-	filePath, err := h.Container.ConfigService.PersistDatasource(cfg)
+	filePath, err := h.Container.AdminService.RegisterDatasource(r.Context(), cfg)
 	if err != nil {
-		WriteErrorStatus(w, http.StatusInternalServerError, err.Error())
+		writeAdminError(w, err)
 		return
 	}
-	user := UserNameFromRequest(r)
-	services.AuditLog().Printf("user=%s | action=register_datasource | datasource=%s | type=%s",
-		user, req.Name, req.Type)
 	WriteOK(w, map[string]string{"name": req.Name, "persisted_to": filePath})
 }
 
@@ -623,15 +518,10 @@ func (h *Handlers) UnregisterDatasource(w http.ResponseWriter, r *http.Request) 
 		WriteError(w, err.Error())
 		return
 	}
-	if _, err := h.Container.ConfigService.GetDatasource(req.Name); err != nil {
-		WriteErrorStatus(w, http.StatusNotFound, "Datasource '"+req.Name+"' not found")
+	if err := h.Container.AdminService.UnregisterDatasource(r.Context(), req.Name); err != nil {
+		writeAdminError(w, err)
 		return
 	}
-	h.Container.ConfigService.UnregisterDatasource(req.Name)
-	h.Container.ConnectionService.Invalidate(req.Name)
-	h.Container.ConfigService.RemoveDatasourceFile(req.Name)
-	user := UserNameFromRequest(r)
-	services.AuditLog().Printf("user=%s | action=unregister_datasource | datasource=%s", user, req.Name)
 	WriteOK(w, map[string]string{"name": req.Name})
 }
 

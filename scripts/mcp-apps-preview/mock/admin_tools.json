@@ -1,0 +1,17 @@
+[
+  {
+    "kind": "tool",
+    "name": "query_orders",
+    "description": "按状态查询订单",
+    "datasource": "shop_mysql",
+    "database": "shop",
+    "template": "SELECT id, amount FROM orders WHERE status = :status LIMIT 100",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "status": { "type": "string" }
+      },
+      "required": ["status"]
+    }
+  }
+]

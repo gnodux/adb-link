@@ -1,8 +1,10 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gnodux/adb-link/internal/models"
@@ -60,6 +62,56 @@ connection:
 	}
 	if dss[0].Type != models.DatabaseTypeMySQL {
 		t.Errorf("type = %q", dss[0].Type)
+	}
+}
+
+func TestReload_ServerMetaBlock(t *testing.T) {
+	dir := t.TempDir()
+	writeYAML(t, dir, "auth.yaml", `
+kind: users
+server:
+  name: adb-link-prod
+  title: "prod gateway"
+  description: "prod desc"
+  environment: "prod 10.0.0.1"
+  role: gateway
+  intro: "intro text"
+  instructions: "extra notes"
+  include_capabilities: false
+users:
+  - name: alice
+    api_key: secret
+`)
+	cs := newTestConfigService(t, dir)
+	meta := cs.ServerMeta()
+	if meta == nil {
+		t.Fatal("ServerMeta() = nil, want configured block")
+	}
+	if meta.Name != "adb-link-prod" || meta.Title != "prod gateway" ||
+		meta.Description != "prod desc" || meta.Environment != "prod 10.0.0.1" ||
+		meta.Role != "gateway" || meta.Intro != "intro text" ||
+		meta.Instructions != "extra notes" {
+		t.Fatalf("unexpected ServerMeta: %+v", meta)
+	}
+	if meta.CapabilitiesEnabled() {
+		t.Error("CapabilitiesEnabled() = true, want false")
+	}
+	if got := len(cs.AllAuthUsers()); got != 1 {
+		t.Fatalf("expected 1 auth user, got %d", got)
+	}
+}
+
+func TestReload_ServerMetaAbsent(t *testing.T) {
+	dir := t.TempDir()
+	writeYAML(t, dir, "auth.yaml", `
+kind: users
+users:
+  - name: bob
+    api_key: secret
+`)
+	cs := newTestConfigService(t, dir)
+	if meta := cs.ServerMeta(); meta != nil {
+		t.Fatalf("ServerMeta() = %+v, want nil", meta)
 	}
 }
 
@@ -312,8 +364,9 @@ func TestRemoveToolFile_DeletesFile(t *testing.T) {
 	dir := t.TempDir()
 	cs := newTestConfigService(t, dir)
 	cs.PersistTool(&models.ToolConfig{Name: "del-tool", Datasource: "x", Template: "1"})
-	if !cs.RemoveToolFile("del-tool") {
-		t.Error("expected true")
+	removed, err := cs.RemoveToolFile("del-tool")
+	if err != nil || !removed {
+		t.Errorf("expected (true, nil), got (%v, %v)", removed, err)
 	}
 	path := filepath.Join(dir, "tool-del-tool.yaml")
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -324,8 +377,9 @@ func TestRemoveToolFile_DeletesFile(t *testing.T) {
 func TestRemoveToolFile_NonExistent_ReturnsFalse(t *testing.T) {
 	dir := t.TempDir()
 	cs := newTestConfigService(t, dir)
-	if cs.RemoveToolFile("nope") {
-		t.Error("expected false for non-existent file")
+	removed, err := cs.RemoveToolFile("nope")
+	if err != nil || removed {
+		t.Errorf("expected (false, nil) for non-existent file, got (%v, %v)", removed, err)
 	}
 }
 
@@ -443,8 +497,8 @@ func TestRegisterDatasource_AppearsInList(t *testing.T) {
 	dir := t.TempDir()
 	cs := newTestConfigService(t, dir)
 	cfg := &models.DatasourceConfig{
-		Name: "dynamic-ds",
-		Type: models.DatabaseTypeSQLite,
+		Name:       "dynamic-ds",
+		Type:       models.DatabaseTypeSQLite,
 		Connection: models.ConnectionConfig{Path: "./test.db"},
 	}
 	cs.RegisterDatasource(cfg)
@@ -501,8 +555,8 @@ func TestPersistDatasource_WritesYAMLFile(t *testing.T) {
 	dir := t.TempDir()
 	cs := newTestConfigService(t, dir)
 	cfg := &models.DatasourceConfig{
-		Name: "persist-ds",
-		Type: models.DatabaseTypeMySQL,
+		Name:       "persist-ds",
+		Type:       models.DatabaseTypeMySQL,
 		Connection: models.ConnectionConfig{Host: "localhost", Port: 3306},
 	}
 	path, err := cs.PersistDatasource(cfg)
@@ -549,8 +603,9 @@ func TestRemoveDatasourceFile_DeletesFile(t *testing.T) {
 	dir := t.TempDir()
 	cs := newTestConfigService(t, dir)
 	cs.PersistDatasource(&models.DatasourceConfig{Name: "del-ds", Type: models.DatabaseTypeMySQL})
-	if !cs.RemoveDatasourceFile("del-ds") {
-		t.Error("expected true")
+	removed, err := cs.RemoveDatasourceFile("del-ds")
+	if err != nil || !removed {
+		t.Errorf("expected (true, nil), got (%v, %v)", removed, err)
 	}
 	path := filepath.Join(dir, "datasource-del-ds.yaml")
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -561,7 +616,116 @@ func TestRemoveDatasourceFile_DeletesFile(t *testing.T) {
 func TestRemoveDatasourceFile_NonExistent_ReturnsFalse(t *testing.T) {
 	dir := t.TempDir()
 	cs := newTestConfigService(t, dir)
-	if cs.RemoveDatasourceFile("nope") {
-		t.Error("expected false for non-existent file")
+	removed, err := cs.RemoveDatasourceFile("nope")
+	if err != nil || removed {
+		t.Errorf("expected (false, nil) for non-existent file, got (%v, %v)", removed, err)
+	}
+}
+
+func TestValidateResourceName(t *testing.T) {
+	valid := []string{"a", "A1", "my-ds", "my.tool", "a_b-1.2", "x" + strings.Repeat("y", 63)}
+	for _, name := range valid {
+		if err := ValidateResourceName(name); err != nil {
+			t.Errorf("ValidateResourceName(%q) unexpected error: %v", name, err)
+		}
+	}
+	invalid := []string{"", ".", "..", "a/b", "../x", "a\\b", " a", "a b", "-lead", "_lead", ".lead", strings.Repeat("a", 65)}
+	for _, name := range invalid {
+		if err := ValidateResourceName(name); !errors.Is(err, ErrInvalidResourceName) {
+			t.Errorf("ValidateResourceName(%q) = %v, want ErrInvalidResourceName", name, err)
+		}
+	}
+}
+
+func TestPersistDatasource_Hardening(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "conf")
+	cs := &ConfigService{configDir: dir}
+	cs.snap.Store(newEmptySnapshot())
+
+	cfg := &models.DatasourceConfig{Name: "hard", Type: models.DatabaseTypeMySQL}
+	path, err := cs.PersistDatasource(cfg)
+	if err != nil {
+		t.Fatalf("PersistDatasource: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("config file perm = %o, want 600", perm)
+	}
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Errorf("config dir perm = %o, want 700", perm)
+	}
+	if tmp, _ := filepath.Glob(filepath.Join(dir, ".tmp-*")); len(tmp) != 0 {
+		t.Errorf("temporary files left behind: %v", tmp)
+	}
+
+	// Overwriting keeps 0600.
+	if _, err := cs.PersistDatasource(cfg); err != nil {
+		t.Fatalf("PersistDatasource overwrite: %v", err)
+	}
+	info, err = os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("perm after overwrite = %o, want 600", perm)
+	}
+}
+
+func TestPersistDatasource_RejectsTraversal(t *testing.T) {
+	dir := t.TempDir()
+	cs := newTestConfigService(t, dir)
+	_, err := cs.PersistDatasource(&models.DatasourceConfig{Name: "../escape", Type: models.DatabaseTypeMySQL})
+	if !errors.Is(err, ErrInvalidResourceName) {
+		t.Fatalf("expected ErrInvalidResourceName, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(filepath.Dir(dir), "escape.yaml")); statErr == nil {
+		t.Error("traversal file was created outside config dir")
+	}
+	_, err = cs.PersistTool(&models.ToolConfig{Name: "../../evil"})
+	if !errors.Is(err, ErrInvalidResourceName) {
+		t.Fatalf("expected ErrInvalidResourceName for tool, got %v", err)
+	}
+}
+
+func TestRemoveDatasourceFile_InvalidName(t *testing.T) {
+	dir := t.TempDir()
+	cs := newTestConfigService(t, dir)
+	removed, err := cs.RemoveDatasourceFile("../escape")
+	if !errors.Is(err, ErrInvalidResourceName) || removed {
+		t.Fatalf("got (%v, %v), want (false, ErrInvalidResourceName)", removed, err)
+	}
+	if _, err := cs.RemoveToolFile("bad name"); !errors.Is(err, ErrInvalidResourceName) {
+		t.Fatalf("tool remove invalid name: %v", err)
+	}
+}
+
+func TestReload_PermissionAdminFlag(t *testing.T) {
+	dir := t.TempDir()
+	writeYAML(t, dir, "permission.yaml", `
+kind: permission
+users: [alice]
+admin: true
+`)
+	writeYAML(t, dir, "permission-off.yaml", `
+kind: permission
+users: [bob]
+admin: true
+enable: false
+`)
+	cs := newTestConfigService(t, dir)
+	perms := cs.AllPermissions()
+	if len(perms) != 1 {
+		t.Fatalf("expected 1 enabled permission doc, got %d", len(perms))
+	}
+	if !perms[0].Admin {
+		t.Error("admin flag should be parsed as true")
 	}
 }

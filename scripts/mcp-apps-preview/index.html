@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MCP Apps 预览宿主</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #eef1f5;
+    --panel: #ffffff;
+    --fg: #1b2026;
+    --muted: #5d6a76;
+    --border: #d7dde4;
+    --accent: #2f6fed;
+    --accent-fg: #ffffff;
+    --code-bg: #f0f3f7;
+    --shadow: 0 1px 3px rgba(16, 24, 40, 0.1);
+  }
+  html[data-theme="dark"] {
+    --bg: #101316;
+    --panel: #1a1e23;
+    --fg: #e7eaee;
+    --muted: #9aa6b2;
+    --border: #2c333b;
+    --accent: #5b8ef7;
+    --accent-fg: #08101f;
+    --code-bg: #23282f;
+    --shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC",
+      "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 15px;
+    line-height: 1.5;
+  }
+  h1, h2, p { margin: 0; }
+  .hidden { display: none !important; }
+
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 18px;
+    padding: 12px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    box-shadow: var(--shadow);
+  }
+  .brand h1 { font-size: 17px; font-weight: 650; }
+  .brand p { font-size: 13px; color: var(--muted); }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .field {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  select, button {
+    font: inherit;
+    color: inherit;
+  }
+  select {
+    padding: 5px 8px;
+    font-size: 13.5px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+  }
+  .btn {
+    min-height: 34px;
+    padding: 6px 13px;
+    font-size: 13.5px;
+    font-weight: 550;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    cursor: pointer;
+  }
+  .btn:hover { filter: brightness(0.97); }
+  .btn--primary {
+    color: var(--accent-fg);
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+  .btn--small { min-height: 26px; padding: 2px 8px; font-size: 12px; }
+
+  .layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 340px;
+    gap: 14px;
+    padding: 14px 16px 24px;
+    align-items: start;
+  }
+  .stage {
+    min-width: 0;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    box-shadow: var(--shadow);
+  }
+  .stage-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 4px 10px;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .stage-head .hint {
+    font-family: ui-monospace, Menlo, Consolas, monospace;
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--muted);
+  }
+  iframe {
+    display: block;
+    width: 100%;
+    height: 620px;
+    min-height: 320px;
+    border: 0;
+    background: var(--bg);
+  }
+
+  .log-panel {
+    position: sticky;
+    top: 14px;
+    display: flex;
+    flex-direction: column;
+    max-height: calc(100vh - 40px);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+  .log-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .log-head h2 { font-size: 14px; font-weight: 650; }
+  .log-list {
+    list-style: none;
+    margin: 0;
+    padding: 6px;
+    overflow-y: auto;
+    flex: 1;
+    min-height: 160px;
+  }
+  .log-item {
+    display: flex;
+    gap: 7px;
+    padding: 3px 6px;
+    border-radius: 5px;
+    font-family: ui-monospace, Menlo, Consolas, monospace;
+    font-size: 11.5px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+  .log-item:nth-child(odd) { background: var(--code-bg); }
+  .log-dir { flex: none; font-weight: 700; }
+  .log-item.in .log-dir { color: var(--accent); }
+  .log-item.out .log-dir { color: #1c7a45; }
+  .log-item.err { color: #c22f2f; }
+  .log-text { min-width: 0; }
+  .log-time { flex: none; color: var(--muted); }
+
+  @media (max-width: 860px) {
+    .layout { grid-template-columns: minmax(0, 1fr); }
+    .log-panel { position: static; max-height: 300px; }
+  }
+  @media (max-width: 480px) {
+    .topbar { padding: 10px 12px; }
+    .layout { padding: 10px 12px 20px; }
+    .controls { width: 100%; }
+    .field { flex: 1 1 150px; }
+    .field select { flex: 1; min-width: 0; }
+    iframe { height: 560px; }
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <h1>MCP Apps 预览宿主</h1>
+    <p>离线宿主模拟 · JSON-RPC over postMessage · 不连接真实模型</p>
+  </div>
+  <div class="controls">
+    <label class="field" for="app-select">应用
+      <select id="app-select">
+        <option value="datasources" selected>数据源</option>
+        <option value="query">查询结果</option>
+        <option value="explain">执行计划</option>
+        <option value="admin">数据源管理</option>
+      </select>
+    </label>
+    <label class="field hidden" id="format-field" for="format-select">计划格式
+      <select id="format-select">
+        <option value="mysql" selected>mysql</option>
+        <option value="postgresql">postgresql</option>
+        <option value="sqlite">sqlite</option>
+        <option value="clickhouse">clickhouse</option>
+        <option value="tidb">tidb</option>
+        <option value="mssql">mssql</option>
+      </select>
+    </label>
+    <button type="button" class="btn" id="theme-btn">暗色</button>
+    <button type="button" class="btn btn--primary" id="resend-btn">重新发送</button>
+  </div>
+</header>
+
+<main class="layout">
+  <section class="stage">
+    <div class="stage-head">
+      <span id="stage-title">数据源</span>
+      <span class="hint">iframe sandbox="allow-scripts"</span>
+    </div>
+    <iframe id="app-frame" sandbox="allow-scripts"
+            title="MCP App 预览"></iframe>
+  </section>
+
+  <aside class="log-panel">
+    <div class="log-head">
+      <h2>消息日志</h2>
+      <button type="button" class="btn btn--small" id="clear-log">清空</button>
+    </div>
+    <ol class="log-list" id="log-list"></ol>
+  </aside>
+</main>
+
+<script src="host.js"></script>
+</body>
+</html>

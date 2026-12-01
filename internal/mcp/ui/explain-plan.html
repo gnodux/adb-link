@@ -1,0 +1,1133 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>执行计划 · adb-link</title>
+<link rel="icon" href="data:,">
+<style>/*@@STYLES@@*/</style>
+</head>
+<body>
+<div class="app-shell">
+  <header class="app-header">
+    <div class="title-group">
+      <h1>执行计划</h1>
+      <p class="meta sub" id="subtitle"></p>
+    </div>
+    <div class="chips" id="chips"></div>
+  </header>
+  <main>
+    <div id="banner"></div>
+    <div class="toolbar hidden" id="toolbar">
+      <div class="seg" role="group" aria-label="视图切换">
+        <button type="button" class="seg-btn active" id="view-tree" aria-pressed="true">树</button>
+        <button type="button" class="seg-btn" id="view-raw" aria-pressed="false">原始</button>
+      </div>
+      <span class="meta" id="format-label"></span>
+    </div>
+    <div id="risk-summary"></div>
+    <div id="tree" class="plan-tree" aria-live="polite"></div>
+    <pre id="raw" class="raw-plan hidden"></pre>
+    <div id="loading" class="loading"><span class="spinner"></span> 正在加载执行计划…</div>
+    <div class="empty hidden" id="empty">
+      <span class="empty-title">暂无可解析的执行计划</span>
+      <span class="empty-hint">工具没有返回执行计划数据。</span>
+    </div>
+  </main>
+</div>
+<script>/*@@BRIDGE@@*/</script>
+<script>
+(function () {
+  'use strict';
+
+  var state = {
+    input: {},
+    data: {},
+    kind: 'unknown',
+    nodes: [],
+    risks: [],
+    cost: null,
+    estRows: null,
+    rawText: '',
+    note: '',
+    view: 'tree',
+    hasResult: false
+  };
+
+  var subtitleEl = document.getElementById('subtitle');
+  var chipsEl = document.getElementById('chips');
+  var bannerEl = document.getElementById('banner');
+  var toolbarEl = document.getElementById('toolbar');
+  var viewTreeEl = document.getElementById('view-tree');
+  var viewRawEl = document.getElementById('view-raw');
+  var formatLabelEl = document.getElementById('format-label');
+  var riskSummaryEl = document.getElementById('risk-summary');
+  var treeEl = document.getElementById('tree');
+  var rawEl = document.getElementById('raw');
+  var loadingEl = document.getElementById('loading');
+  var emptyEl = document.getElementById('empty');
+
+  var KIND_NAMES = {
+    mysql: 'MySQL JSON',
+    postgresql: 'PostgreSQL',
+    sqlite: 'SQLite',
+    clickhouse: 'ClickHouse',
+    tidb: 'TiDB',
+    mssql: 'MSSQL',
+    unknown: '未知格式'
+  };
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function isObj(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  function textOf(value) {
+    if (value === null || value === undefined) return '';
+    return String(value);
+  }
+
+  function num(value) {
+    if (value === null || value === undefined || value === '') return null;
+    var n = Number(value);
+    return isFinite(n) ? n : null;
+  }
+
+  function fmtNum(value) {
+    var n = num(value);
+    if (n === null) return textOf(value);
+    return n.toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+  }
+
+  function fmtCost(value) {
+    var n = num(value);
+    if (n === null) return '—';
+    return n.toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+  }
+
+  function showBanner(message) {
+    bannerEl.textContent = '';
+    if (!message) return;
+    var box = el('div', 'error-banner');
+    box.appendChild(el('span', 'error-tag', '错误'));
+    box.appendChild(el('span', '', message));
+    bannerEl.appendChild(box);
+  }
+
+  function contentText(result) {
+    if (!result || !Array.isArray(result.content)) return '';
+    var parts = [];
+    result.content.forEach(function (item) {
+      if (item && item.type === 'text' && typeof item.text === 'string') parts.push(item.text);
+    });
+    return parts.join('\n').trim();
+  }
+
+  function resultError(result) {
+    if (!result) return '';
+    var text = contentText(result);
+    if (result.isError) return text || '工具执行失败';
+    if (text && /^error\s*:/i.test(text)) return text;
+    var data = isObj(result.structuredContent) ? result.structuredContent : null;
+    if (data && data.success === false) return textOf(data.error) || text || '工具执行失败';
+    return '';
+  }
+
+  function unwrap(data) {
+    if (isObj(data) && data.success === false) return data;
+    if (isObj(data) && isObj(data.data) && Array.isArray(data.data.rows)) return data.data;
+    return data;
+  }
+
+  function addChip(label, value, title) {
+    var chip = el('span', 'chip');
+    if (title) chip.title = title;
+    chip.appendChild(el('span', 'chip-label', label));
+    chip.appendChild(el('span', 'chip-value', value));
+    chipsEl.appendChild(chip);
+  }
+
+  function newNode(title, subtitle) {
+    return {
+      title: title || '',
+      subtitle: subtitle || '',
+      meta: [],
+      detail: '',
+      risks: [],
+      children: []
+    };
+  }
+
+  function pushMeta(node, label, value) {
+    if (value === null || value === undefined || value === '') return;
+    node.meta.push([label, String(value)]);
+  }
+
+  function mkRisk(level, label, detail) {
+    return { level: level, label: label, detail: detail };
+  }
+
+  function walk(node, fn) {
+    fn(node);
+    node.children.forEach(function (child) { walk(child, fn); });
+  }
+
+  function collectRisks(nodes) {
+    var out = [];
+    nodes.forEach(function (node) {
+      walk(node, function (n) { out = out.concat(n.risks); });
+    });
+    return out;
+  }
+
+  function riskLevel(node) {
+    var level = '';
+    node.risks.forEach(function (risk) {
+      if (risk.level === 'high') level = 'high';
+      else if (risk.level === 'medium' && level !== 'high') level = 'medium';
+      else if (risk.level === 'low' && !level) level = 'low';
+    });
+    return level;
+  }
+
+  /* ---------------- parsing helpers ---------------- */
+
+  function parseJsonText(text) {
+    if (typeof text !== 'string') return undefined;
+    var trimmed = text.trim();
+    if (!trimmed || (trimmed.charAt(0) !== '{' && trimmed.charAt(0) !== '[')) return undefined;
+    try {
+      return JSON.parse(trimmed);
+    } catch (err) {
+      return undefined;
+    }
+  }
+
+  function findJson(rows) {
+    for (var i = 0; i < rows.length; i += 1) {
+      var row = rows[i];
+      if (!Array.isArray(row)) continue;
+      for (var j = 0; j < row.length; j += 1) {
+        var cell = row[j];
+        if (Array.isArray(cell)) return cell;
+        if (isObj(cell) && (cell.query_block || cell.Plan || cell['Node Type'])) return cell;
+        var parsed = parseJsonText(cell);
+        if (parsed !== undefined) return parsed;
+      }
+    }
+    return undefined;
+  }
+
+  function findXml(rows) {
+    for (var i = 0; i < rows.length; i += 1) {
+      var row = rows[i];
+      if (!Array.isArray(row)) continue;
+      for (var j = 0; j < row.length; j += 1) {
+        var cell = row[j];
+        if (typeof cell === 'string' && /<RelOp\b|<ShowPlanXML\b/.test(cell)) return cell.trim();
+      }
+    }
+    return '';
+  }
+
+  function findPlainText(rows) {
+    var best = '';
+    rows.forEach(function (row) {
+      if (!Array.isArray(row)) return;
+      row.forEach(function (cell) {
+        if (typeof cell !== 'string') return;
+        if (/<RelOp\b|^\s*[[{]/.test(cell)) return;
+        if (cell.split('\n').length > best.split('\n').length) best = cell;
+      });
+    });
+    return best;
+  }
+
+  function columnIndex(columns, names) {
+    for (var i = 0; i < columns.length; i += 1) {
+      var name = textOf(columns[i] && columns[i].name).toLowerCase().replace(/[\s_]+/g, '');
+      for (var j = 0; j < names.length; j += 1) {
+        if (name === names[j]) return i;
+      }
+    }
+    return -1;
+  }
+
+  /* ---------------- MySQL ---------------- */
+
+  var MYSQL_ACCESS = {
+    'ALL': '全表扫描',
+    'index': '全索引扫描',
+    'range': '范围扫描',
+    'ref': '索引查找',
+    'eq_ref': '唯一索引查找',
+    'const': '常量查找',
+    'system': '系统表',
+    'fulltext': '全文检索',
+    'index_merge': '索引合并',
+    'ref_or_null': '索引查找 (含 NULL)',
+    'unique_subquery': '唯一子查询索引',
+    'index_subquery': '子查询索引'
+  };
+
+  function mysqlTableNode(table) {
+    var t = table && table.table ? table.table : table;
+    var access = textOf(t.access_type);
+    var title = MYSQL_ACCESS[access] || (access ? access.toUpperCase() : '表访问');
+    var node = newNode(title, textOf(t.table_name));
+    pushMeta(node, 'access_type', access);
+    pushMeta(node, '扫描行数', t.rows_examined_per_scan === undefined ? '' : fmtNum(t.rows_examined_per_scan));
+    pushMeta(node, '产出行数', t.rows_produced_per_join === undefined ? '' : fmtNum(t.rows_produced_per_join));
+    if (t.filtered !== undefined && t.filtered !== null) pushMeta(node, '过滤率', t.filtered + '%');
+    pushMeta(node, '使用索引', t.key || '');
+    pushMeta(node, '候选索引', Array.isArray(t.possible_keys) ? t.possible_keys.join(', ') : t.possible_keys);
+    var cost = t.cost_info || {};
+    pushMeta(node, '前缀成本', cost.prefix_cost || '');
+    pushMeta(node, '查询成本', cost.query_cost || '');
+
+    var extras = [];
+    if (t.using_index) extras.push('覆盖索引');
+    if (t.using_join_buffer) extras.push('join buffer: ' + t.using_join_buffer);
+    if (t.using_filesort) extras.push('using_filesort');
+    if (t.using_temporary_table) extras.push('using_temporary_table');
+    node.detail = extras.join(' · ');
+
+    var rowsExamined = num(t.rows_examined_per_scan);
+    var filtered = num(t.filtered);
+    var prefixCost = num(cost.prefix_cost);
+
+    if (access === 'ALL') {
+      node.risks.push(mkRisk('high', '全表扫描', '表 ' + (t.table_name || '') + ' 使用 access_type=ALL，未使用索引'));
+    }
+    if (t.using_filesort) {
+      node.risks.push(mkRisk('high', '文件排序', 'using_filesort=true，需要额外排序'));
+    }
+    if (t.using_temporary_table) {
+      node.risks.push(mkRisk('high', '临时表', 'using_temporary_table=true，可能写入磁盘临时表'));
+    }
+    if (t.using_join_buffer) {
+      node.risks.push(mkRisk('medium', '无索引关联', '关联使用 join buffer（' + t.using_join_buffer + '）'));
+    }
+    if (rowsExamined !== null && rowsExamined > 1000000) {
+      node.risks.push(mkRisk('medium', '估算行数过大', '扫描行数 ' + fmtNum(rowsExamined) + ' > 1,000,000'));
+    }
+    if (filtered !== null && filtered < 10) {
+      node.risks.push(mkRisk('medium', '过滤率过低', 'filtered=' + filtered + '%，大部分扫描行被丢弃'));
+    }
+    if (prefixCost !== null && prefixCost > 100000) {
+      node.risks.push(mkRisk('low', '成本偏高', '前缀成本 ' + fmtCost(prefixCost) + ' > 100,000'));
+    }
+    return node;
+  }
+
+  function mysqlOperation(key, raw) {
+    var labels = {
+      ordering_operation: '排序',
+      grouping_operation: '分组',
+      duplicates_removal: '去重',
+      union_result: 'UNION 结果',
+      materialized_from_subquery: '物化子查询'
+    };
+    var node = newNode(labels[key] || key, '');
+    var cost = raw.cost_info || {};
+    pushMeta(node, '查询成本', cost.query_cost || '');
+    pushMeta(node, '前缀成本', cost.prefix_cost || '');
+    if (raw.using_filesort) {
+      node.risks.push(mkRisk('high', '文件排序', key + ' 阶段 using_filesort=true'));
+    }
+    if (raw.using_temporary_table) {
+      node.risks.push(mkRisk('high', '临时表', key + ' 阶段 using_temporary_table=true'));
+    }
+    node.children = mysqlChildren(raw);
+    return node;
+  }
+
+  function mysqlPart(raw) {
+    if (!isObj(raw)) return null;
+    if (raw.query_block) return mysqlQueryBlock(raw.query_block);
+    if (raw.table && isObj(raw.table)) return mysqlTableNode(raw.table);
+    if (raw.table_name || raw.access_type) return mysqlTableNode(raw);
+    return null;
+  }
+
+  function mysqlChildren(obj) {
+    var out = [];
+    if (!isObj(obj)) return out;
+    if (obj.table && isObj(obj.table)) out.push(mysqlTableNode(obj.table));
+    if (Array.isArray(obj.nested_loop)) {
+      obj.nested_loop.forEach(function (item) {
+        var node = mysqlPart(item);
+        if (node) out.push(node);
+      });
+    }
+    ['ordering_operation', 'grouping_operation', 'duplicates_removal', 'union_result',
+      'materialized_from_subquery'].forEach(function (key) {
+      if (isObj(obj[key])) out.push(mysqlOperation(key, obj[key]));
+    });
+    if (isObj(obj.query_block)) out.push(mysqlQueryBlock(obj.query_block));
+    if (Array.isArray(obj.attached_subqueries)) {
+      obj.attached_subqueries.forEach(function (item) {
+        var node = mysqlPart(item) || (item && item.query_block ? mysqlQueryBlock(item.query_block) : null);
+        if (node) out.push(node);
+      });
+    }
+    if (Array.isArray(obj.query_specifications)) {
+      obj.query_specifications.forEach(function (item) {
+        if (item && item.query_block) out.push(mysqlQueryBlock(item.query_block));
+      });
+    }
+    return out;
+  }
+
+  function mysqlQueryBlock(qb) {
+    var node = newNode('查询块', qb.select_id === undefined ? '' : 'select #' + qb.select_id);
+    var cost = qb.cost_info || {};
+    pushMeta(node, '查询成本', cost.query_cost || '');
+    if (num(cost.query_cost) !== null && num(cost.query_cost) > 100000) {
+      node.risks.push(mkRisk('low', '总成本偏高', 'query_cost=' + fmtCost(cost.query_cost) + ' > 100,000'));
+    }
+    node.children = mysqlChildren(qb);
+    return node;
+  }
+
+  function mysqlMaxRows(obj, best) {
+    var max = best || 0;
+    if (Array.isArray(obj)) {
+      obj.forEach(function (item) { max = Math.max(max, mysqlMaxRows(item, max)); });
+      return max;
+    }
+    if (!isObj(obj)) return max;
+    var rows = num(obj.rows_examined_per_scan);
+    if (rows !== null) max = Math.max(max, rows);
+    Object.keys(obj).forEach(function (key) {
+      if (isObj(obj[key]) || Array.isArray(obj[key])) max = Math.max(max, mysqlMaxRows(obj[key], max));
+    });
+    return max;
+  }
+
+  function parseMysqlJson(parsed) {
+    var qb = parsed.query_block ? parsed.query_block : parsed;
+    var nodes = [mysqlQueryBlock(qb)];
+    var cost = num(qb.cost_info && qb.cost_info.query_cost);
+    return { nodes: nodes, cost: cost, estRows: mysqlMaxRows(qb, 0) || null };
+  }
+
+  function parseMysqlTable(columns, rows) {
+    var idx = {
+      table: columnIndex(columns, ['table']),
+      type: columnIndex(columns, ['type']),
+      key: columnIndex(columns, ['key']),
+      possible: columnIndex(columns, ['possiblekeys']),
+      rows: columnIndex(columns, ['rows']),
+      filtered: columnIndex(columns, ['filtered']),
+      extra: columnIndex(columns, ['extra'])
+    };
+    var nodes = [];
+    var maxRows = 0;
+    rows.forEach(function (row) {
+      var access = textOf(row[idx.type]);
+      var node = newNode(MYSQL_ACCESS[access] || (access ? access.toUpperCase() : '表访问'), textOf(row[idx.table]));
+      pushMeta(node, 'type', access);
+      pushMeta(node, 'rows', idx.rows >= 0 ? fmtNum(row[idx.rows]) : '');
+      pushMeta(node, 'filtered', idx.filtered >= 0 ? textOf(row[idx.filtered]) + '%' : '');
+      pushMeta(node, 'key', idx.key >= 0 ? row[idx.key] : '');
+      var extra = idx.extra >= 0 ? textOf(row[idx.extra]) : '';
+      node.detail = extra;
+      var rowCount = idx.rows >= 0 ? num(row[idx.rows]) : null;
+      if (rowCount !== null) maxRows = Math.max(maxRows, rowCount);
+      if (access === 'ALL') node.risks.push(mkRisk('high', '全表扫描', '表 ' + textOf(row[idx.table]) + ' 使用全表扫描'));
+      if (/filesort/i.test(extra)) node.risks.push(mkRisk('high', '文件排序', extra));
+      if (/temporary/i.test(extra)) node.risks.push(mkRisk('high', '临时表', extra));
+      if (/join buffer/i.test(extra)) node.risks.push(mkRisk('medium', '无索引关联', extra));
+      var filteredNum = idx.filtered >= 0 ? num(row[idx.filtered]) : null;
+      if (filteredNum !== null && filteredNum < 10) {
+        node.risks.push(mkRisk('medium', '过滤率过低', 'filtered=' + filteredNum + '%'));
+      }
+      if (rowCount !== null && rowCount > 1000000) {
+        node.risks.push(mkRisk('medium', '估算行数过大', 'rows=' + fmtNum(rowCount)));
+      }
+      nodes.push(node);
+    });
+    return { nodes: nodes, cost: null, estRows: maxRows || null };
+  }
+
+  /* ---------------- PostgreSQL ---------------- */
+
+  function pgHasIndexScan(plan) {
+    if (/Index Scan|Index Only Scan|Bitmap Index Scan/i.test(textOf(plan['Node Type']))) return true;
+    return Array.isArray(plan.Plans) && plan.Plans.some(pgHasIndexScan);
+  }
+
+  function pgNode(plan) {
+    var title = textOf(plan['Node Type']) || 'Node';
+    var subtitle = textOf(plan['Relation Name']);
+    var index = textOf(plan['Index Name']);
+    if (subtitle && index) subtitle += ' · ' + index;
+    else if (!subtitle && index) subtitle = index;
+    var node = newNode(title, subtitle);
+
+    pushMeta(node, 'Startup Cost', fmtCost(plan['Startup Cost']));
+    pushMeta(node, 'Total Cost', fmtCost(plan['Total Cost']));
+    pushMeta(node, 'Plan Rows', plan['Plan Rows'] === undefined ? '' : fmtNum(plan['Plan Rows']));
+    if (plan['Actual Rows'] !== undefined) pushMeta(node, 'Actual Rows', fmtNum(plan['Actual Rows']));
+
+    var details = [];
+    ['Filter', 'Index Cond', 'Hash Cond', 'Join Filter', 'Sort Key', 'Sort Method',
+      'Rows Removed by Filter', 'Recheck Cond'].forEach(function (key) {
+      if (plan[key] === undefined || plan[key] === null || plan[key] === '') return;
+      var value = Array.isArray(plan[key]) ? plan[key].join(', ') : plan[key];
+      details.push(key + ': ' + value);
+    });
+    node.detail = details.join('\n');
+
+    var totalCost = num(plan['Total Cost']);
+    var planRows = num(plan['Plan Rows']);
+    var removed = num(plan['Rows Removed by Filter']);
+    var sortMethod = textOf(plan['Sort Method']);
+
+    if (/Seq Scan|Parallel Seq Scan/i.test(title)) {
+      node.risks.push(mkRisk('high', '全表扫描', 'Seq Scan on ' + (subtitle || 'table')));
+    }
+    if (/Sort/i.test(title)) {
+      node.risks.push(mkRisk('medium', '排序操作', 'Sort 节点产生额外排序开销'));
+    }
+    if (/external|disk/i.test(sortMethod)) {
+      node.risks.push(mkRisk('high', '磁盘排序', 'Sort Method: ' + sortMethod));
+    }
+    if (/Hash Join/i.test(title) && !pgHasIndexScan(plan)) {
+      node.risks.push(mkRisk('medium', '哈希连接无索引', 'Hash Join 子树中没有 Index Scan'));
+    }
+    if (planRows !== null && planRows > 1000000) {
+      node.risks.push(mkRisk('medium', '估算行数过大', 'Plan Rows=' + fmtNum(planRows) + ' > 1,000,000'));
+    }
+    if (removed !== null && planRows !== null && removed > Math.max(planRows * 10, 10000)) {
+      node.risks.push(mkRisk('medium', '过滤效率低', 'Rows Removed by Filter=' + fmtNum(removed)));
+    }
+    if (totalCost !== null && totalCost > 100000) {
+      node.risks.push(mkRisk('low', '成本偏高', 'Total Cost=' + fmtCost(totalCost) + ' > 100,000'));
+    }
+
+    node.children = (Array.isArray(plan.Plans) ? plan.Plans : []).map(pgNode);
+    return node;
+  }
+
+  function parsePostgres(parsed) {
+    var entries = Array.isArray(parsed) ? parsed : [parsed];
+    var nodes = [];
+    var cost = null;
+    var estRows = null;
+    entries.forEach(function (entry) {
+      var plan = entry && entry.Plan ? entry.Plan : (entry && entry['Node Type'] ? entry : null);
+      if (!plan) return;
+      if (cost === null) cost = num(plan['Total Cost']);
+      if (estRows === null) estRows = num(plan['Plan Rows']);
+      nodes.push(pgNode(plan));
+    });
+    return { nodes: nodes, cost: cost, estRows: estRows };
+  }
+
+  /* ---------------- SQLite ---------------- */
+
+  var SQLITE_PREFIXES = [
+    'AUTOMATIC PARTIAL COVERING INDEX',
+    'AUTOMATIC COVERING INDEX',
+    'CORRELATED SCALAR SUBQUERY',
+    'SCAN SUBQUERY',
+    'SEARCH SUBQUERY',
+    'SCAN TABLE',
+    'SEARCH TABLE',
+    'USE TEMP B-TREE',
+    'CO-ROUTINE',
+    'MULTI-INDEX OR',
+    'MATERIALIZE',
+    'LIST SUBQUERY',
+    'COMPOUND QUERY',
+    'BLOOM FILTER',
+    'SCALAR SUBQUERY',
+    'DISTINCT',
+    'MERGE',
+    'RESULT',
+    'FILTER'
+  ];
+
+  function sqliteSplitDetail(detail) {
+    var text = textOf(detail);
+    for (var i = 0; i < SQLITE_PREFIXES.length; i += 1) {
+      var prefix = SQLITE_PREFIXES[i];
+      if (text.toUpperCase().indexOf(prefix) === 0) {
+        return { title: prefix, rest: text.slice(prefix.length).trim() };
+      }
+    }
+    var space = text.indexOf(' ');
+    if (space > 0) return { title: text.slice(0, space), rest: text.slice(space + 1).trim() };
+    return { title: text || '步骤', rest: '' };
+  }
+
+  function sqliteNode(id, parent, detail) {
+    var split = sqliteSplitDetail(detail);
+    var node = newNode(split.title, split.rest);
+    pushMeta(node, 'id', id);
+    pushMeta(node, 'parent', parent);
+    node.detail = textOf(detail);
+    node.parentKey = String(parent);
+    var upper = textOf(detail).toUpperCase();
+
+    if (split.title === 'SCAN TABLE') {
+      node.risks.push(mkRisk('high', '全表扫描', detail));
+    }
+    if (/TEMP B-TREE/.test(upper)) {
+      node.risks.push(mkRisk('high', '临时表/排序', detail));
+    }
+    if (split.title.indexOf('AUTOMATIC') === 0) {
+      node.risks.push(mkRisk('medium', '自动索引', '优化器需要临时构建索引：' + detail));
+    }
+    if (split.title === 'SCAN SUBQUERY') {
+      node.risks.push(mkRisk('medium', '子查询全扫描', detail));
+    }
+    return node;
+  }
+
+  function parseSqlite(columns, rows) {
+    var idIdx = columnIndex(columns, ['id']);
+    var parentIdx = columnIndex(columns, ['parent']);
+    var detailIdx = columnIndex(columns, ['detail']);
+    if (detailIdx < 0) detailIdx = columns.length - 1;
+    var byId = {};
+    var ordered = [];
+    rows.forEach(function (row, order) {
+      var id = idIdx >= 0 ? row[idIdx] : order;
+      var parent = parentIdx >= 0 ? row[parentIdx] : 0;
+      var node = sqliteNode(id, parent, row[detailIdx]);
+      node.order = order;
+      byId[String(id)] = node;
+      ordered.push(node);
+    });
+    var roots = [];
+    ordered.forEach(function (node) {
+      var parent = byId[node.parentKey];
+      if (parent && parent !== node) parent.children.push(node);
+      else roots.push(node);
+    });
+    return { nodes: roots, cost: null, estRows: null };
+  }
+
+  /* ---------------- ClickHouse ---------------- */
+
+  function clickhouseNode(content) {
+    var text = textOf(content);
+    var cut = text.indexOf('(');
+    var colon = text.indexOf(':');
+    if (cut < 0 || (colon > 0 && colon < cut)) cut = colon;
+    var title = cut > 0 ? text.slice(0, cut).trim() : text;
+    var subtitle = cut > 0 ? text.slice(cut).trim() : '';
+    if (!title) title = text;
+    var node = newNode(title, subtitle);
+    if (/full scan/i.test(text)) node.risks.push(mkRisk('high', '全表扫描', text));
+    if (/temporary|temp table/i.test(text)) node.risks.push(mkRisk('high', '临时表', text));
+    if (/sorting|prefix sort/i.test(text)) node.risks.push(mkRisk('medium', '排序操作', text));
+    return node;
+  }
+
+  function parseClickhouse(text) {
+    var roots = [];
+    var stack = [{ indent: -1, children: roots }];
+    text.split(/\r?\n/).forEach(function (line) {
+      if (!line.trim()) return;
+      var match = line.match(/^([ \t]*)(.*)$/);
+      var indent = match[1].replace(/\t/g, '    ').length;
+      var content = match[2].trim();
+      var node = clickhouseNode(content);
+      while (stack.length > 1 && stack[stack.length - 1].indent >= indent) stack.pop();
+      stack[stack.length - 1].children.push(node);
+      stack.push({ indent: indent, children: node.children });
+    });
+    return { nodes: roots, cost: null, estRows: null };
+  }
+
+  /* ---------------- TiDB ---------------- */
+
+  function parseTidb(columns, rows) {
+    var idIdx = columnIndex(columns, ['id']);
+    var rowsIdx = columnIndex(columns, ['estrows']);
+    var taskIdx = columnIndex(columns, ['task']);
+    var accessIdx = columnIndex(columns, ['accessobject']);
+    var infoIdx = columnIndex(columns, ['operatorinfo']);
+    var nodes = [];
+    var estRows = null;
+    rows.forEach(function (row) {
+      var id = idIdx >= 0 ? textOf(row[idIdx]) : '';
+      var est = rowsIdx >= 0 ? num(row[rowsIdx]) : null;
+      var access = accessIdx >= 0 ? textOf(row[accessIdx]) : '';
+      var info = infoIdx >= 0 ? textOf(row[infoIdx]) : '';
+      if (estRows === null && est !== null) estRows = est;
+      var node = newNode(id || '算子', access);
+      pushMeta(node, 'estRows', rowsIdx >= 0 ? fmtNum(row[rowsIdx]) : '');
+      pushMeta(node, 'task', taskIdx >= 0 ? row[taskIdx] : '');
+      node.detail = info;
+
+      var probe = id + ' ' + info;
+      if (/TableFullScan|TableRangeScan/i.test(probe)) {
+        node.risks.push(mkRisk('high', '全表扫描', id + (access ? ' · ' + access : '')));
+      }
+      if (/IndexFullScan/i.test(probe)) {
+        node.risks.push(mkRisk('high', '全索引扫描', id));
+      }
+      if (/hash\s*join/i.test(probe)) {
+        node.risks.push(mkRisk('medium', '哈希连接', '哈希连接在大数据量下可能消耗较多内存'));
+      }
+      if (/Sort/i.test(id)) {
+        node.risks.push(mkRisk('medium', '排序操作', id));
+      }
+      if (/disk|spill/i.test(probe)) {
+        node.risks.push(mkRisk('high', '临时落盘', probe));
+      }
+      if (est !== null && est > 1000000) {
+        node.risks.push(mkRisk('medium', '估算行数过大', 'estRows=' + fmtNum(est)));
+      }
+      nodes.push(node);
+    });
+    return { nodes: nodes, cost: null, estRows: estRows };
+  }
+
+  /* ---------------- MSSQL ---------------- */
+
+  function stripBrackets(value) {
+    return textOf(value).replace(/^\[|\]$/g, '');
+  }
+
+  function mssqlObjectLabel(rel) {
+    var objects = rel.getElementsByTagName('Object');
+    if (!objects.length) return '';
+    var object = objects[0];
+    var parts = [];
+    ['Schema', 'Table', 'Index'].forEach(function (attr) {
+      var value = object.getAttribute(attr);
+      if (value) parts.push(stripBrackets(value));
+    });
+    return parts.join(' · ');
+  }
+
+  function mssqlNode(rel) {
+    var physical = rel.getAttribute('PhysicalOp') || '';
+    var logical = rel.getAttribute('LogicalOp') || '';
+    var objectLabel = mssqlObjectLabel(rel);
+    var node = newNode(physical || logical || 'RelOp', objectLabel);
+    pushMeta(node, 'LogicalOp', logical);
+    pushMeta(node, 'EstimateRows', rel.getAttribute('EstimateRows') || '');
+    pushMeta(node, 'EstimateIO', rel.getAttribute('EstimateIO') || '');
+    pushMeta(node, 'EstimateCPU', rel.getAttribute('EstimateCPU') || '');
+
+    var counters = rel.getElementsByTagName('RunTimeCountersPerThread');
+    if (counters.length) {
+      pushMeta(node, 'ActualRows', counters[0].getAttribute('ActualRows') || '');
+    }
+
+    var estimateRows = num(rel.getAttribute('EstimateRows'));
+    var estimateIO = num(rel.getAttribute('EstimateIO'));
+    var probe = physical + ' ' + logical;
+
+    if (/Table Scan|Clustered Index Scan/i.test(probe)) {
+      node.risks.push(mkRisk('high', '全表扫描', probe + (objectLabel ? ' · ' + objectLabel : '')));
+    } else if (/Index Scan/i.test(probe)) {
+      node.risks.push(mkRisk('medium', '索引扫描', probe));
+    }
+    if (/Sort/i.test(probe)) {
+      node.risks.push(mkRisk('medium', '排序操作', 'Sort 使用 tempdb 排序'));
+    }
+    if (/Hash Match/i.test(probe)) {
+      node.risks.push(mkRisk('medium', '哈希连接', 'Hash Match 可能消耗较多内存'));
+    }
+    if (estimateRows !== null && estimateRows > 1000000) {
+      node.risks.push(mkRisk('medium', '估算行数过大', 'EstimateRows=' + fmtNum(estimateRows)));
+    }
+    if (estimateIO !== null && estimateIO > 100000) {
+      node.risks.push(mkRisk('low', 'IO 成本偏高', 'EstimateIO=' + fmtCost(estimateIO)));
+    }
+    return node;
+  }
+
+  function parseMssql(xml) {
+    var doc = null;
+    try {
+      doc = new DOMParser().parseFromString(xml, 'application/xml');
+    } catch (err) {
+      return { nodes: [], cost: null, estRows: null, note: 'XML 解析失败' };
+    }
+    if (!doc || doc.getElementsByTagName('parsererror').length) {
+      return { nodes: [], cost: null, estRows: null, note: 'XML 解析失败' };
+    }
+    var relOps = Array.prototype.slice.call(doc.getElementsByTagName('RelOp'));
+    if (!relOps.length) {
+      return { nodes: [], cost: null, estRows: null, note: 'XML 中没有 RelOp 节点' };
+    }
+    var byElement = [];
+    var roots = [];
+    relOps.forEach(function (rel) {
+      var node = mssqlNode(rel);
+      byElement.push({ rel: rel, node: node });
+    });
+    var map = new Map();
+    byElement.forEach(function (entry) { map.set(entry.rel, entry.node); });
+    byElement.forEach(function (entry) {
+      var parentEl = entry.rel.parentElement;
+      while (parentEl && parentEl.tagName !== 'RelOp') parentEl = parentEl.parentElement;
+      var parentNode = parentEl ? map.get(parentEl) : null;
+      if (parentNode && parentNode !== entry.node) parentNode.children.push(entry.node);
+      else roots.push(entry.node);
+    });
+    /* MSSQL has no query-level cost; sum operator I/O + CPU as an estimate. */
+    var totalCost = 0;
+    relOps.forEach(function (rel) {
+      totalCost += (num(rel.getAttribute('EstimateIO')) || 0) +
+        (num(rel.getAttribute('EstimateCPU')) || 0);
+    });
+    var estRows = num(relOps[0].getAttribute('EstimateRows'));
+    return { nodes: roots, cost: Math.round(totalCost * 100) / 100, estRows: estRows };
+  }
+
+  /* ---------------- analysis entry ---------------- */
+
+  function hasColumn(columns, name) {
+    return columnIndex(columns, [name]) >= 0;
+  }
+
+  function analyzeData(data) {
+    var rows = Array.isArray(data.rows) ? data.rows : [];
+    var columns = Array.isArray(data.columns) ? data.columns : [];
+    var db = textOf(data.database_type).toLowerCase();
+    var parsed = findJson(rows);
+    var xml = findXml(rows);
+    var plain = findPlainText(rows);
+    var kind = '';
+
+    if (/tidb/.test(db)) kind = 'tidb';
+    else if (/mysql|maria/.test(db)) kind = 'mysql';
+    else if (/postgres|pgsql|gauss/.test(db)) kind = 'postgresql';
+    else if (/sqlite/.test(db)) kind = 'sqlite';
+    else if (/clickhouse/.test(db)) kind = 'clickhouse';
+    else if (/mssql|sqlserver|tsql/.test(db)) kind = 'mssql';
+    else if (isObj(parsed) && parsed.query_block) kind = 'mysql';
+    else if (Array.isArray(parsed) && parsed.some(function (item) { return item && item.Plan; })) kind = 'postgresql';
+    else if (xml) kind = 'mssql';
+    else if (hasColumn(columns, 'parent') && hasColumn(columns, 'detail')) kind = 'sqlite';
+    else if (hasColumn(columns, 'estrows')) kind = 'tidb';
+    else if (plain) kind = 'clickhouse';
+    else kind = 'unknown';
+
+    state.kind = kind;
+    state.note = '';
+    state.nodes = [];
+    state.cost = null;
+    state.estRows = null;
+
+    if (kind === 'mysql') {
+      if (isObj(parsed) && parsed.query_block) {
+        var my = parseMysqlJson(parsed);
+        state.nodes = my.nodes;
+        state.cost = my.cost;
+        state.estRows = my.estRows;
+        state.rawText = JSON.stringify(parsed, null, 2);
+      } else if (isObj(parsed)) {
+        var my2 = parseMysqlJson(parsed);
+        state.nodes = my2.nodes;
+        state.cost = my2.cost;
+        state.estRows = my2.estRows;
+        state.rawText = JSON.stringify(parsed, null, 2);
+      } else if (columns.length && rows.length) {
+        var tab = parseMysqlTable(columns, rows);
+        state.nodes = tab.nodes;
+        state.cost = tab.cost;
+        state.estRows = tab.estRows;
+        state.rawText = JSON.stringify({ columns: columns, rows: rows }, null, 2);
+      } else {
+        state.note = '未找到 MySQL JSON 或 tabular 执行计划内容';
+      }
+    } else if (kind === 'postgresql') {
+      if (parsed) {
+        var pg = parsePostgres(parsed);
+        state.nodes = pg.nodes;
+        state.cost = pg.cost;
+        state.estRows = pg.estRows;
+        state.rawText = JSON.stringify(parsed, null, 2);
+        if (!state.nodes.length) state.note = '未解析出 PostgreSQL Plan 节点';
+      } else if (plain) {
+        state.note = 'PostgreSQL 文本执行计划暂以原始文本展示';
+        state.rawText = plain;
+      } else {
+        state.note = '未找到 PostgreSQL JSON 执行计划';
+      }
+    } else if (kind === 'sqlite') {
+      var lite = parseSqlite(columns, rows);
+      state.nodes = lite.nodes;
+      state.rawText = JSON.stringify({ columns: columns, rows: rows }, null, 2);
+      if (!state.nodes.length) state.note = '没有可用的 id / parent / detail 行';
+    } else if (kind === 'clickhouse') {
+      if (plain) {
+        state.nodes = parseClickhouse(plain).nodes;
+        state.rawText = plain;
+      } else {
+        state.note = '未找到 ClickHouse 文本执行计划';
+      }
+    } else if (kind === 'tidb') {
+      var tidb = parseTidb(columns, rows);
+      state.nodes = tidb.nodes;
+      state.estRows = tidb.estRows;
+      state.rawText = JSON.stringify({ columns: columns, rows: rows }, null, 2);
+    } else if (kind === 'mssql') {
+      if (xml) {
+        var ms = parseMssql(xml);
+        state.nodes = ms.nodes;
+        state.cost = ms.cost;
+        state.estRows = ms.estRows;
+        state.rawText = xml;
+        state.note = ms.note || '';
+      } else {
+        state.note = '未找到 ShowPlanXML 内容';
+        state.rawText = JSON.stringify({ columns: columns, rows: rows }, null, 2);
+      }
+    } else {
+      state.note = '无法识别的执行计划格式，以下为原始结果。';
+      state.rawText = plain || JSON.stringify({ columns: columns, rows: rows }, null, 2);
+    }
+
+    state.risks = collectRisks(state.nodes);
+  }
+
+  /* ---------------- rendering ---------------- */
+
+  function renderHeader() {
+    var input = state.input || {};
+    var dbType = textOf(state.data.database_type) || KIND_NAMES[state.kind] || '未知';
+    var parts = [dbType];
+    if (input.datasource_name) parts.push(textOf(input.datasource_name));
+    if (input.database) parts.push(textOf(input.database));
+    subtitleEl.textContent = state.hasResult
+      ? parts.join(' · ')
+      : '正在等待 explain_query 结果…';
+    subtitleEl.title = textOf(input.sql);
+
+    chipsEl.textContent = '';
+    addChip('耗时', state.hasResult
+      ? (num(state.data.execution_time_ms) === null
+        ? '—'
+        : (num(state.data.execution_time_ms) < 10
+          ? num(state.data.execution_time_ms).toFixed(2)
+          : num(state.data.execution_time_ms).toFixed(1)) + ' ms')
+      : '—');
+    addChip('风险', state.risks.length);
+    addChip('总成本', state.cost === null ? '—' : fmtCost(state.cost));
+    addChip('估算行数', state.estRows === null ? '—' : fmtNum(state.estRows));
+    formatLabelEl.textContent = '格式: ' + (KIND_NAMES[state.kind] || state.kind);
+  }
+
+  function riskBadge(risk) {
+    var badge = el('span', 'risk risk--' + risk.level, risk.label);
+    badge.title = risk.detail;
+    return badge;
+  }
+
+  function buildPlanNode(node) {
+    var level = riskLevel(node);
+    var card = el('div', 'plan-node' + (level ? ' risk-' + level : ''));
+
+    var head = el('div', 'plan-node-head');
+    head.appendChild(el('span', 'plan-op', node.title));
+    if (node.subtitle) head.appendChild(el('span', 'plan-obj', node.subtitle));
+    card.appendChild(head);
+
+    if (node.meta.length) {
+      var meta = el('div', 'plan-node-meta');
+      node.meta.forEach(function (pair) {
+        var item = el('span');
+        item.appendChild(el('span', 'm-label', pair[0]));
+        item.appendChild(el('span', 'm-value', pair[1]));
+        meta.appendChild(item);
+      });
+      card.appendChild(meta);
+    }
+
+    if (node.detail) {
+      card.appendChild(el('div', 'plan-node-detail', node.detail));
+    }
+
+    if (node.risks.length) {
+      var risks = el('div', 'plan-node-risks');
+      node.risks.forEach(function (risk) { risks.appendChild(riskBadge(risk)); });
+      card.appendChild(risks);
+    }
+
+    if (node.children.length) {
+      var children = el('div', 'plan-children');
+      var toggleRow = el('div', 'plan-toggle-row');
+      var toggle = el('button', 'btn btn--sm btn--ghost', '收起子节点 (' + node.children.length + ')');
+      toggle.type = 'button';
+      toggle.setAttribute('aria-expanded', 'true');
+      toggle.addEventListener('click', function () {
+        var collapsed = children.classList.toggle('collapsed');
+        toggle.textContent = (collapsed ? '展开' : '收起') + '子节点 (' + node.children.length + ')';
+        toggle.setAttribute('aria-expanded', String(!collapsed));
+        window.McpApp.setSize();
+      });
+      toggleRow.appendChild(toggle);
+      card.appendChild(toggleRow);
+      node.children.forEach(function (child) {
+        children.appendChild(buildPlanNode(child));
+      });
+      card.appendChild(children);
+    }
+
+    return card;
+  }
+
+  function renderRiskSummary() {
+    riskSummaryEl.textContent = '';
+    if (!state.hasResult) return;
+    if (state.kind === 'unknown' && !state.nodes.length) return;
+    if (!state.risks.length) {
+      var notice = el('div', 'notice notice--ok risk-summary');
+      notice.appendChild(el('span', '', '未发现明显风险'));
+      riskSummaryEl.appendChild(notice);
+      return;
+    }
+    var counts = { high: 0, medium: 0, low: 0 };
+    state.risks.forEach(function (risk) { counts[risk.level] += 1; });
+    var wrap = el('div', 'chips risk-summary');
+    [['high', '高'], ['medium', '中'], ['low', '低']].forEach(function (pair) {
+      if (!counts[pair[0]]) return;
+      var badge = el('span', 'risk risk--' + pair[0], pair[1] + '风险 ' + counts[pair[0]]);
+      badge.title = pair[1] + '风险节点共 ' + counts[pair[0]] + ' 个';
+      wrap.appendChild(badge);
+    });
+    riskSummaryEl.appendChild(wrap);
+  }
+
+  function renderTree() {
+    treeEl.textContent = '';
+    if (state.note) {
+      var note = el('div', 'notice notice--warn');
+      note.appendChild(el('span', '', state.note));
+      treeEl.appendChild(note);
+    }
+    state.nodes.forEach(function (node) {
+      treeEl.appendChild(buildPlanNode(node));
+    });
+    if (!state.nodes.length && state.rawText) {
+      var pre = el('pre', 'raw-plan');
+      pre.textContent = state.rawText;
+      treeEl.appendChild(pre);
+    }
+  }
+
+  function renderRaw() {
+    rawEl.textContent = state.rawText || '';
+  }
+
+  function setView(view) {
+    state.view = view;
+    var isTree = view === 'tree';
+    viewTreeEl.classList.toggle('active', isTree);
+    viewRawEl.classList.toggle('active', !isTree);
+    viewTreeEl.setAttribute('aria-pressed', String(isTree));
+    viewRawEl.setAttribute('aria-pressed', String(!isTree));
+    treeEl.classList.toggle('hidden', !isTree);
+    rawEl.classList.toggle('hidden', isTree);
+    window.McpApp.setSize();
+  }
+
+  function render() {
+    renderHeader();
+    renderRiskSummary();
+
+    loadingEl.classList.add('hidden');
+
+    if (!state.hasResult) {
+      toolbarEl.classList.add('hidden');
+      treeEl.classList.add('hidden');
+      rawEl.classList.add('hidden');
+      emptyEl.classList.add('hidden');
+      window.McpApp.setSize();
+      return;
+    }
+
+    var hasContent = state.nodes.length > 0 || !!state.rawText;
+    toolbarEl.classList.toggle('hidden', !hasContent);
+    emptyEl.classList.toggle('hidden', hasContent);
+    if (!hasContent) {
+      treeEl.classList.add('hidden');
+      rawEl.classList.add('hidden');
+      riskSummaryEl.classList.add('hidden');
+      window.McpApp.setSize();
+      return;
+    }
+    riskSummaryEl.classList.remove('hidden');
+
+    renderTree();
+    renderRaw();
+    setView(state.view);
+  }
+
+  function handleResult(result) {
+    var error = resultError(result);
+    if (error) {
+      showBanner(error);
+      state.hasResult = true;
+      state.nodes = [];
+      state.risks = [];
+      state.rawText = '';
+      state.note = '';
+      state.kind = 'unknown';
+      state.cost = null;
+      state.estRows = null;
+      state.data = {};
+      render();
+      return;
+    }
+    showBanner('');
+    var data = unwrap(window.McpApp.extractData(result));
+    if (!isObj(data)) data = {};
+    state.data = data;
+    analyzeData(data);
+    state.hasResult = true;
+    render();
+  }
+
+  viewTreeEl.addEventListener('click', function () { setView('tree'); });
+  viewRawEl.addEventListener('click', function () { setView('raw'); });
+
+  window.McpApp.onToolInput(function (params) {
+    var args = params && isObj(params.arguments) ? params.arguments : (isObj(params) ? params : {});
+    state.input = args;
+    renderHeader();
+    window.McpApp.setSize();
+  });
+
+  window.McpApp.onToolResult(function (result) {
+    handleResult(result);
+  });
+
+  window.McpApp.onToolCancelled(function () {
+    state.hasResult = true;
+    state.nodes = [];
+    state.rawText = '';
+    showBanner('查询已取消。');
+    render();
+  });
+
+  renderHeader();
+
+  window.McpApp.init({ name: 'adb-link-explain-plan', version: '1.0.0' })
+    .catch(function (err) {
+      state.hasResult = true;
+      showBanner('无法连接到 MCP Apps 宿主: ' + (err && err.message ? err.message : String(err)));
+      render();
+    });
+})();
+</script>
+</body>
+</html>

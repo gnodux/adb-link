@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>数据源 · adb-link</title>
+<link rel="icon" href="data:,">
+<style>/*@@STYLES@@*/</style>
+</head>
+<body>
+<div class="app-shell">
+  <header class="app-header">
+    <div class="title-group">
+      <h1>数据源</h1>
+      <p class="meta" id="count">共 0 个数据源</p>
+    </div>
+    <div class="search">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <circle cx="11" cy="11" r="7"/>
+        <path d="m20 20-3.5-3.5"/>
+      </svg>
+      <label class="sr-only" for="search-input">搜索数据源</label>
+      <input id="search-input" type="search" autocomplete="off" spellcheck="false"
+             placeholder="搜索名称 / 类型 / 描述">
+    </div>
+  </header>
+  <main>
+    <div id="banner"></div>
+    <div id="cards" class="cards" aria-live="polite"></div>
+    <div id="empty" class="empty hidden">
+      <span class="empty-title">暂无数据源</span>
+      <span class="empty-hint">请检查配置或权限，然后重新调用 list_datasources。</span>
+    </div>
+  </main>
+</div>
+<script>/*@@BRIDGE@@*/</script>
+<script>
+(function () {
+  'use strict';
+
+  var DATA = [];
+  var query = '';
+  var hasResult = false;
+  var cancelled = false;
+
+  var cardsEl = document.getElementById('cards');
+  var emptyEl = document.getElementById('empty');
+  var countEl = document.getElementById('count');
+  var bannerEl = document.getElementById('banner');
+  var searchEl = document.getElementById('search-input');
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function isObj(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  function textOf(value) {
+    if (value === null || value === undefined || value === '') return '';
+    return String(value);
+  }
+
+  function showBanner(message) {
+    bannerEl.textContent = '';
+    if (!message) return;
+    var box = el('div', 'error-banner');
+    box.appendChild(el('span', 'error-tag', '错误'));
+    box.appendChild(el('span', '', message));
+    bannerEl.appendChild(box);
+  }
+
+  function normalize(data) {
+    if (Array.isArray(data)) return data;
+    if (isObj(data)) {
+      if (Array.isArray(data.datasources)) return data.datasources;
+      if (Array.isArray(data.data)) return data.data;
+      if (Array.isArray(data.items)) return data.items;
+    }
+    return [];
+  }
+
+  function renderSkeleton() {
+    cardsEl.textContent = '';
+    for (var i = 0; i < 3; i += 1) {
+      var card = el('article', 'card');
+      var head = el('div', 'card-head');
+      var bar = el('span', 'skeleton');
+      bar.style.width = (120 + i * 24) + 'px';
+      bar.style.height = '16px';
+      head.appendChild(bar);
+      card.appendChild(head);
+      [70, 94, 58].forEach(function (pct) {
+        var line = el('span', 'skeleton');
+        line.style.width = pct + '%';
+        card.appendChild(line);
+      });
+      cardsEl.appendChild(card);
+    }
+    countEl.textContent = '正在加载数据源…';
+  }
+
+  function matches(ds) {
+    if (!query) return true;
+    var haystack = [ds.name, ds.type, ds.description]
+      .map(function (v) { return textOf(v).toLowerCase(); })
+      .join(' ');
+    return haystack.indexOf(query.toLowerCase()) !== -1;
+  }
+
+  function buildChips(serverInfo) {
+    var chips = el('div', 'chips');
+    if (!isObj(serverInfo)) return null;
+    var entries = [
+      ['版本', serverInfo.version],
+      ['sql_mode', serverInfo.sql_mode],
+      ['时区', serverInfo.timezone]
+    ];
+    entries.forEach(function (pair) {
+      if (pair[1] === undefined || pair[1] === null || pair[1] === '') return;
+      var chip = el('span', 'chip');
+      chip.title = pair[0] + ': ' + pair[1];
+      chip.appendChild(el('span', 'chip-label', pair[0]));
+      chip.appendChild(el('span', 'chip-value', pair[1]));
+      chips.appendChild(chip);
+    });
+    return chips.childNodes.length ? chips : null;
+  }
+
+  function buildDialect(dialect) {
+    var wrap = el('div', 'card-section');
+    if (!isObj(dialect)) return wrap;
+    wrap.appendChild(el('div', 'section-label', '方言'));
+    if (dialect.notes) {
+      wrap.appendChild(el('p', 'notes', dialect.notes));
+    }
+    var rows = [
+      ['SQL 风格', dialect.sql_style],
+      ['标识符引号', dialect.identifier_quote],
+      ['字符串引号', dialect.string_quote],
+      ['分页语法', dialect.limit_syntax]
+    ];
+    var grid = el('dl', 'kv-grid');
+    var used = false;
+    rows.forEach(function (pair) {
+      if (pair[1] === undefined || pair[1] === null || pair[1] === '') return;
+      used = true;
+      grid.appendChild(el('dt', 'kv-label', pair[0]));
+      var dd = el('dd', 'kv-value', pair[1]);
+      grid.appendChild(dd);
+    });
+    if (used) wrap.appendChild(grid);
+    return wrap;
+  }
+
+  function buildFeatures(features) {
+    if (!Array.isArray(features) || !features.length) return null;
+    var wrap = el('div', 'card-section');
+    wrap.appendChild(el('div', 'section-label', '特性'));
+    var list = el('div', 'tag-list features');
+    var collapsed = features.length > 6;
+    if (collapsed) list.className += ' collapsed';
+    features.forEach(function (feature, index) {
+      var tag = el('span', 'tag tag--feat', feature);
+      if (collapsed && index >= 6) tag.className += ' is-extra';
+      list.appendChild(tag);
+    });
+    wrap.appendChild(list);
+    if (collapsed) {
+      var toggle = el('button', 'btn btn--sm btn--ghost', '展开全部 (' + features.length + ')');
+      toggle.type = 'button';
+      toggle.setAttribute('aria-expanded', 'false');
+      toggle.addEventListener('click', function () {
+        var isCollapsed = list.classList.toggle('collapsed');
+        toggle.textContent = isCollapsed ? '展开全部 (' + features.length + ')' : '收起特性';
+        toggle.setAttribute('aria-expanded', String(!isCollapsed));
+        window.McpApp.setSize();
+      });
+      wrap.appendChild(toggle);
+    }
+    return wrap;
+  }
+
+  function buildCard(ds) {
+    var card = el('article', 'card');
+
+    var head = el('div', 'card-head');
+    var title = el('h2', 'card-title', textOf(ds.name) || '(未命名)');
+    head.appendChild(title);
+
+    var badges = el('div', 'badges');
+    var typeBadge = el('span', 'badge badge--type', textOf(ds.type) || 'unknown');
+    typeBadge.title = '数据库类型: ' + (textOf(ds.type) || 'unknown');
+    badges.appendChild(typeBadge);
+    if (ds.shadow) {
+      var shadow = el('span', 'badge badge--shadow', '影子');
+      shadow.title = '影子数据源仅用于结构参考，禁止执行查询';
+      badges.appendChild(shadow);
+    }
+    head.appendChild(badges);
+    card.appendChild(head);
+
+    var desc = el('p', ds.description ? 'ds-desc' : 'ds-desc is-muted',
+      ds.description ? textOf(ds.description) : '暂无描述');
+    card.appendChild(desc);
+
+    var dialect = buildDialect(ds.dialect);
+    if (dialect.childNodes.length) card.appendChild(dialect);
+
+    var chips = buildChips(ds.server_info);
+    if (chips) {
+      var serverSection = el('div', 'card-section');
+      serverSection.appendChild(el('div', 'section-label', '服务器'));
+      serverSection.appendChild(chips);
+      card.appendChild(serverSection);
+    }
+
+    if (isObj(ds.server_info) && Array.isArray(ds.server_info.extensions) &&
+        ds.server_info.extensions.length) {
+      var extSection = el('div', 'card-section');
+      extSection.appendChild(el('div', 'section-label', '扩展'));
+      var tags = el('div', 'tag-list');
+      ds.server_info.extensions.forEach(function (ext) {
+        tags.appendChild(el('span', 'tag tag--ext', ext));
+      });
+      extSection.appendChild(tags);
+      card.appendChild(extSection);
+    }
+
+    var features = buildFeatures(isObj(ds.dialect) ? ds.dialect.features : null);
+    if (features) card.appendChild(features);
+
+    return card;
+  }
+
+  function render() {
+    cardsEl.textContent = '';
+    if (!hasResult) {
+      renderSkeleton();
+      emptyEl.classList.add('hidden');
+      return;
+    }
+    var filtered = DATA.filter(matches);
+    var shadows = DATA.filter(function (ds) { return isObj(ds) && ds.shadow; }).length;
+    countEl.textContent = query
+      ? '匹配 ' + filtered.length + ' / ' + DATA.length + ' 个数据源'
+      : '共 ' + DATA.length + ' 个数据源' + (shadows ? ' · ' + shadows + ' 个影子' : '');
+    filtered.forEach(function (ds) {
+      cardsEl.appendChild(buildCard(ds));
+    });
+    if (!filtered.length) {
+      emptyEl.classList.remove('hidden');
+      emptyEl.querySelector('.empty-title').textContent = DATA.length ? '没有匹配的数据源' : '暂无数据源';
+      emptyEl.querySelector('.empty-hint').textContent = DATA.length
+        ? '试试更换搜索关键词。'
+        : (cancelled ? '工具调用已取消。' : '请检查配置或权限，然后重新调用 list_datasources。');
+    } else {
+      emptyEl.classList.add('hidden');
+    }
+    window.McpApp.setSize();
+  }
+
+  searchEl.addEventListener('input', function () {
+    query = searchEl.value.trim();
+    render();
+  });
+
+  window.McpApp.onToolResult(function (result) {
+    var data = window.McpApp.extractData(result);
+    if (data && data.success === false) {
+      showBanner(textOf(data.error) || '工具调用失败');
+      data = [];
+    } else {
+      showBanner('');
+    }
+    cancelled = false;
+    DATA = normalize(data);
+    hasResult = true;
+    render();
+  });
+
+  window.McpApp.onToolCancelled(function () {
+    cancelled = true;
+    DATA = [];
+    hasResult = true;
+    render();
+  });
+
+  renderSkeleton();
+
+  window.McpApp.init({ name: 'adb-link-datasources', version: '1.0.0' })
+    .catch(function (err) {
+      hasResult = true;
+      showBanner('无法连接到 MCP Apps 宿主: ' + (err && err.message ? err.message : String(err)));
+      render();
+    });
+})();
+</script>
+</body>
+</html>

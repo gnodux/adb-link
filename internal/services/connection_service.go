@@ -17,8 +17,8 @@ import (
 type ConnectionService struct {
 	mu              sync.Mutex
 	configService   *config.ConfigService
-	sqlConns        map[string]*sql.DB       // key: datasource::database
-	nonSQLClients   map[string]NonSQLClient  // key: datasource
+	sqlConns        map[string]*sql.DB            // key: datasource::database
+	nonSQLClients   map[string]NonSQLClient       // key: datasource
 	serverInfoCache map[string]*models.ServerInfo // key: datasource
 
 	healthCancel context.CancelFunc
@@ -288,12 +288,16 @@ func (cs *ConnectionService) StopHealthCheck() {
 }
 
 func (cs *ConnectionService) runHealthCheck(ctx context.Context, interval time.Duration, maxFailures int) {
+	// Capture the done channel now: StopHealthCheck clears the field before
+	// cancelling, so reading it inside the deferred close would find nil and
+	// leave StopHealthCheck waiting forever.
+	cs.mu.Lock()
+	done := cs.healthDone
+	cs.mu.Unlock()
 	defer func() {
-		cs.mu.Lock()
-		if cs.healthDone != nil {
-			close(cs.healthDone)
+		if done != nil {
+			close(done)
 		}
-		cs.mu.Unlock()
 	}()
 
 	failures := make(map[string]int)

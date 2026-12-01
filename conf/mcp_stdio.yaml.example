@@ -16,6 +16,9 @@ users:
 kind: permission
 groups: ["mcp"]
 enable: true
+# Local stdio is treated as trusted; remove this line to revoke management
+# (the admin App and management tools then fail closed).
+admin: true
 rules:
   - datasource: "*"
     databases: ["*"]

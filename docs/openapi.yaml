@@ -138,7 +138,7 @@ paths:
       operationId: registerDatasource
       tags: [Datasources]
       summary: Register a new datasource
-      description: Dynamically registers a new datasource with connection validation.
+      description: 'Dynamically registers a new datasource with connection validation. Requires an admin grant (permission `admin: true`).'
       requestBody:
         required: true
         content:
@@ -170,13 +170,15 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          $ref: "#/components/responses/Forbidden"
 
   /api/datasources/unregister:
     post:
       operationId: unregisterDatasource
       tags: [Datasources]
       summary: Unregister a datasource
-      description: Removes a datasource configuration and closes its connections.
+      description: Removes a datasource configuration and closes its connections. Requires an admin grant.
       requestBody:
         required: true
         content:
@@ -200,6 +202,8 @@ paths:
                             type: string
         "404":
           $ref: "#/components/responses/NotFound"
+        "403":
+          $ref: "#/components/responses/Forbidden"
 
   /api/databases/list:
     post:
@@ -502,7 +506,7 @@ paths:
       operationId: registerTool
       tags: [Tools]
       summary: Register a new tool
-      description: Dynamically registers a new query tool with a SQL/DSL template.
+      description: Dynamically registers a new query tool with a SQL/DSL template. Requires an admin grant.
       requestBody:
         required: true
         content:
@@ -534,13 +538,15 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          $ref: "#/components/responses/Forbidden"
 
   /api/tool/unregister:
     post:
       operationId: unregisterTool
       tags: [Tools]
       summary: Unregister a tool
-      description: Removes a tool configuration.
+      description: Removes a tool configuration. Requires an admin grant.
       requestBody:
         required: true
         content:
@@ -564,6 +570,8 @@ paths:
                             type: string
         "404":
           $ref: "#/components/responses/NotFound"
+        "403":
+          $ref: "#/components/responses/Forbidden"
 
   /api/tool/async/{tool_name}/submit:
     post:

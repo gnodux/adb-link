@@ -14,6 +14,7 @@ type Container struct {
 	ConnectionService *ConnectionService
 	MetadataService   *MetadataService
 	PermissionService *PermissionService
+	AdminService      *AdminService
 	SchemaService     *SchemaService
 	QueryService      *QueryService
 	AsyncQueryService *AsyncQueryService
@@ -28,6 +29,7 @@ func NewContainer(settings *config.Settings) *Container {
 
 	metaSvc := NewMetadataService(cfgSvc.AllMetadata())
 	permSvc := NewPermissionService(cfgSvc.AllAuthUsers(), cfgSvc.AllPermissions())
+	adminSvc := NewAdminService(cfgSvc, connSvc, permSvc)
 	schemaSvc := NewSchemaService(cfgSvc, connSvc, metaSvc, permSvc)
 	querySvc := NewQueryService(connSvc, cfgSvc, permSvc)
 	asyncSvc := NewAsyncQueryService(querySvc, cfgSvc, settings.AsyncQueryTTL)
@@ -40,6 +42,7 @@ func NewContainer(settings *config.Settings) *Container {
 		ConnectionService: connSvc,
 		MetadataService:   metaSvc,
 		PermissionService: permSvc,
+		AdminService:      adminSvc,
 		SchemaService:     schemaSvc,
 		QueryService:      querySvc,
 		AsyncQueryService: asyncSvc,

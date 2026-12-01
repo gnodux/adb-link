@@ -1,0 +1,27 @@
+[
+  {
+    "kind": "datasource",
+    "name": "shop_mysql",
+    "type": "mysql",
+    "description": "订单与用户主库",
+    "connection": {
+      "host": "db.local",
+      "port": 3306,
+      "username": "shop_ro",
+      "password": "***",
+      "default_database": "shop"
+    },
+    "options": {
+      "pool_size": 5
+    }
+  },
+  {
+    "kind": "datasource",
+    "name": "local_sqlite",
+    "type": "sqlite",
+    "description": "本地演示库",
+    "connection": {
+      "path": "/data/shop.db"
+    }
+  }
+]

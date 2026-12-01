@@ -39,3 +39,14 @@ Thumbs.db
 
 # Qoder CLI
 .qoder/
+
+# Claude agent planning artifacts
+.claude/
+
+# Codegraph index
+.codegraph/
+
+# Local deployment tooling (never committed)
+deploy/
+compose.yaml
+scripts/deploy-remote.sh

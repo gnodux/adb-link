@@ -7,7 +7,7 @@
 A lightweight, high-performance database gateway designed for AI agents — providing unified SQL access, schema discovery, and tool orchestration across multiple database engines via REST API and MCP (Model Context Protocol).
 
 [![Go](https://img.shields.io/badge/Go-1.22+-00ADD8?style=flat-square&logo=go)](https://go.dev)
-[![MCP](https://img.shields.io/badge/MCP-2024--11--05-blueviolet?style=flat-square)](https://modelcontextprotocol.io)
+[![MCP](https://img.shields.io/badge/MCP-go--sdk%20v1.9-blueviolet?style=flat-square)](https://modelcontextprotocol.io)
 [![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey?style=flat-square)]()
 
@@ -251,6 +251,21 @@ For remote or multi-client access, use the HTTP transport:
 adb-link run-all  # serves MCP at /mcp endpoint
 ```
 
+### MCP Apps
+
+`list_datasources`, `execute_query`, and `explain_query` are bound to
+[MCP Apps](https://modelcontextprotocol.io) views: datasource cards, a paginated
+result table, and an execution plan tree with risk highlighting. Hosts that do not
+support Apps receive the same results as plain text.
+
+Datasource and tool management has its own admin console
+(`ui://adb-link/admin.html`, opened via `open_datasource_admin`). Management tools
+are admin-only and app-only: they never appear in the model's `tools/list` or
+instructions, `tools/call` is rejected without an `admin: true` grant, and
+passwords are submitted from the console over the bridge so credentials never
+enter the model context. See [docs/mcp-apps.md](docs/mcp-apps.md) for protocol
+details and the local preview host (`scripts/mcp-apps-preview/`).
+
 ---
 
 ## Documentation
@@ -327,9 +342,18 @@ All MCP tools are available via `tools/call`:
 - `explain_query` — Execution plan
 - `submit_async_query` — Async query
 - `get_async_query_status` / `get_async_query_result` — Poll async results
+- *Any dynamically registered tool*
+
+Management tools are **admin-only and app-only** (never listed to the model):
+
+- `open_datasource_admin` — Open the admin console (bound to `ui://adb-link/admin.html`)
+- `list_datasources_admin` / `list_tools_admin` — Admin listings with secrets masked
 - `register_tool` / `unregister_tool` — Dynamic tool management
 - `register_datasource` / `unregister_datasource` — Dynamic datasource management
-- *Any dynamically registered tool*
+
+Admin status requires `admin: true` on a permission document matching the user or
+group. With no users configured every identity is admin; REST management endpoints
+enforce the same check and return `403` for non-admins.
 
 ### Configuration
 

@@ -107,6 +107,48 @@ users:
 | `email` | No | User email |
 | `description` | No | User description |
 
+### Server metadata (MCP instructions)
+
+A users document may carry an optional `server:` block describing this adb-link
+instance. It is returned in the MCP `initialize` response: `server.name` becomes
+`serverInfo.name`, and the rest is composed into the `instructions` field
+together with an auto-generated capability summary (datasource catalog, tool
+inventory, usage conventions). Configure it when one agent connects to several
+adb-link servers and must tell them apart.
+
+```yaml
+kind: users
+server:
+  name: adb-link-prod
+  title: "adb-link @ app-server-prod"
+  description: "Unified database gateway for internal databases"
+  environment: "prod LAN 10.0.0.1 / Rocky Linux 10 / podman"
+  role: "Read-first data query gateway"
+  intro: "Datasources are added by dropping YAML files into the config dir."
+  instructions: |
+    Use datasource `billing` for financial questions.
+  include_capabilities: true
+users:
+  - name: admin
+    api_key: "${ADB_LINK_API_KEY}"
+    group: admin
+```
+
+| Field | Description |
+|-------|-------------|
+| `name` | MCP `serverInfo.name` (default `adb-link`) |
+| `title` | Human-readable title shown in instructions |
+| `description` | Purpose of this instance (defaults to a generic description) |
+| `environment` | Where the server runs (network, host, OS, ...) |
+| `role` | Role of this instance from the agent's perspective |
+| `intro` | Free-form introduction |
+| `instructions` | Extra text appended verbatim as "Instance notes" |
+| `include_capabilities` | Include the auto-generated datasource/tools/usage section (default `true`) |
+
+Instructions are evaluated on every `initialize`, so config hot-reloads reach
+new sessions. MCP has no instructions-update notification — clients must
+reconnect to pick up changes.
+
 ---
 
 ## Permission Rules
@@ -115,6 +157,7 @@ users:
 kind: permission
 groups: ["admin"]
 enable: true
+admin: true
 rules:
   - datasource: "*"
     databases: ["*"]
@@ -127,8 +170,9 @@ tools: ["*"]
 
 | Field | Description |
 |-------|-------------|
-| `groups` | List of groups this permission applies to |
+| `groups` / `users` | Groups or users this permission applies to (exact names) |
 | `enable` | Whether this permission set is active |
+| `admin` | Grants management capabilities (datasource/tool registration, secret handling, REST management endpoints). Default `false` |
 | `rules` | List of access rules |
 | `rules[].datasource` | Datasource glob pattern |
 | `rules[].databases` | Database glob patterns |
@@ -137,6 +181,15 @@ tools: ["*"]
 | `tools` | Tool glob patterns |
 
 Glob patterns support `*` (match any) and exact names.
+
+### Admin semantics
+
+`admin: true` is matched exactly: the caller's user name must appear in `users`,
+or their non-empty group in `groups`. It does **not** imply datasource access —
+`rules` and `tools` still apply. With no `users` documents at all, every
+identity (including stdio's `mcp_stdio_user`) is admin so local development works
+out of the box; once any user exists, management fails closed unless a grant
+matches. The flag hot-reloads with the rest of the permission file.
 
 ---
 

@@ -43,6 +43,42 @@ func (ps *PermissionService) UpdateState(authUsers map[string]*models.AuthUser, 
 	ps.mu.Unlock()
 }
 
+// IsAdmin reports whether the user may perform management operations.
+//
+// No auth users configured at all means every caller is an administrator,
+// preserving the local/dev (and default stdio) bypass. Otherwise only named
+// users matching an enabled permission document with admin: true are admins,
+// either by exact user name or by non-empty group membership.
+func (ps *PermissionService) IsAdmin(userName string) bool {
+	ps.mu.RLock()
+	users := ps.authUsersByName
+	perms := ps.permissions
+	ps.mu.RUnlock()
+
+	if len(users) == 0 {
+		return true
+	}
+	if userName == "" {
+		return false
+	}
+	group := ""
+	if u, ok := users[userName]; ok {
+		group = u.Group
+	}
+	for _, p := range perms {
+		if p == nil || !p.Admin || !p.IsEnabled() {
+			continue
+		}
+		if containsString(p.Users, userName) {
+			return true
+		}
+		if group != "" && containsString(p.Groups, group) {
+			return true
+		}
+	}
+	return false
+}
+
 func (ps *PermissionService) getUserGroup(userName string) string {
 	ps.mu.RLock()
 	defer ps.mu.RUnlock()

@@ -1,86 +1,97 @@
 package mcp
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
-	"sync"
+	"sync/atomic"
+	"time"
+
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// readResult carries a single line (or error) from the background reader goroutine.
-type readResult struct {
-	line []byte
-	err  error
-}
+// When stdin closes, the SDK closes the connection immediately and drops any
+// messages still buffered by the line decoder. Piped input (printf ... | run-mcp)
+// hits this every time, so EOF is delayed until the session has been quiet for a
+// moment, letting already-read requests finish writing their responses.
+const (
+	eofQuietPeriod = 250 * time.Millisecond
+	eofMaxDrain    = 30 * time.Second
+)
 
-// ServeStdio runs the MCP server over stdin/stdout using newline-delimited JSON-RPC.
-// A background goroutine performs the blocking read so that context cancellation
-// (e.g. from Ctrl+C / SIGINT) can interrupt the loop promptly.
+// ServeStdio runs the MCP server over the provided streams using
+// newline-delimited JSON-RPC.
 func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) error {
-	reader := bufio.NewReader(in)
-	var writeMu sync.Mutex
-
-	writeJSON := func(v any) error {
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		b, err := json.Marshal(v)
-		if err != nil {
-			return err
-		}
-		if _, err := out.Write(append(b, '\n')); err != nil {
-			return err
-		}
-		return nil
+	stream := &stdioStream{}
+	transport := &sdkmcp.IOTransport{
+		Reader: io.NopCloser(&quietEOFReader{r: in, stream: stream}),
+		Writer: stream.writer(out),
 	}
-
-	// Allow server-initiated notifications.
-	s.SetNotifyFn(func(method string, params any) {
-		_ = writeJSON(&Notification{JSONRPC: JSONRPCVersion, Method: method, Params: params})
-	})
-
-	// Run the blocking ReadBytes in a dedicated goroutine so we can
-	// select on ctx.Done() without being stuck in a syscall.
-	ch := make(chan readResult, 1)
-	go func() {
-		for {
-			line, err := reader.ReadBytes('\n')
-			ch <- readResult{line, err}
-			if err != nil {
-				return
-			}
-		}
-	}()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case res := <-ch:
-			if res.err != nil {
-				if res.err == io.EOF {
-					return nil
-				}
-				return res.err
-			}
-			if len(res.line) == 0 {
-				continue
-			}
-			var req Request
-			if err := json.Unmarshal(res.line, &req); err != nil {
-				_ = writeJSON(&Response{
-					JSONRPC: JSONRPCVersion,
-					Error:   &RPCError{Code: ErrCodeParse, Message: err.Error()},
-				})
-				continue
-			}
-			resp := s.HandleRequest(ctx, &req)
-			if resp != nil {
-				if err := writeJSON(resp); err != nil {
-					return fmt.Errorf("failed to write response: %w", err)
-				}
-			}
-		}
+	err := s.sdk.Run(ctx, transport)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, io.EOF):
+		return nil
+	default:
+		return err
 	}
 }
+
+type stdioStream struct {
+	lastActivity atomic.Int64
+}
+
+func (s *stdioStream) touch() {
+	s.lastActivity.Store(time.Now().UnixNano())
+}
+
+func (s *stdioStream) writer(w io.Writer) io.WriteCloser {
+	return &activityWriter{w: w, stream: s}
+}
+
+// waitQuiet blocks until no read or write activity has occurred for quiet, or
+// until max has elapsed.
+func (s *stdioStream) waitQuiet(quiet, max time.Duration) {
+	deadline := time.Now().Add(max)
+	for {
+		last := time.Unix(0, s.lastActivity.Load())
+		if time.Since(last) >= quiet || !time.Now().Before(deadline) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+type quietEOFReader struct {
+	r      io.Reader
+	stream *stdioStream
+}
+
+func (q *quietEOFReader) Read(p []byte) (int, error) {
+	n, err := q.r.Read(p)
+	if n > 0 {
+		q.stream.touch()
+	}
+	if err == io.EOF {
+		q.stream.waitQuiet(eofQuietPeriod, eofMaxDrain)
+	}
+	return n, err
+}
+
+type activityWriter struct {
+	w      io.Writer
+	stream *stdioStream
+}
+
+func (a *activityWriter) Write(p []byte) (int, error) {
+	n, err := a.w.Write(p)
+	if n > 0 {
+		a.stream.touch()
+	}
+	return n, err
+}
+
+func (a *activityWriter) Close() error { return nil }

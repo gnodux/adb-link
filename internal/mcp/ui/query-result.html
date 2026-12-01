@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>查询结果 · adb-link</title>
+<link rel="icon" href="data:,">
+<style>/*@@STYLES@@*/</style>
+</head>
+<body>
+<div class="app-shell">
+  <header class="app-header">
+    <div class="title-group">
+      <h1 id="title">查询结果</h1>
+      <p class="meta sub" id="subtitle"></p>
+    </div>
+    <div class="chips" id="stat-chips"></div>
+  </header>
+  <main>
+    <div id="banner"></div>
+    <div id="loading" class="loading"><span class="spinner"></span> 正在加载查询结果…</div>
+    <div class="toolbar hidden" id="toolbar">
+      <span class="meta" id="range-info"></span>
+      <div class="toolbar-right">
+        <label class="meta" for="page-size">每页
+          <select class="select" id="page-size">
+            <option value="50">50</option>
+            <option value="100" selected>100</option>
+            <option value="200">200</option>
+          </select> 行
+        </label>
+        <button type="button" class="btn btn--accent hidden" id="load-more">加载更多</button>
+      </div>
+    </div>
+    <div class="table-wrap hidden" id="table-wrap">
+      <table class="data-table" id="grid">
+        <thead><tr id="head-row"></tr></thead>
+        <tbody id="body"></tbody>
+      </table>
+    </div>
+    <div class="pager hidden" id="pager">
+      <button type="button" class="btn btn--sm" id="prev-page">上一页</button>
+      <span class="page-info" id="page-info"></span>
+      <button type="button" class="btn btn--sm" id="next-page">下一页</button>
+    </div>
+    <div class="empty hidden" id="empty">
+      <span class="empty-title">暂无结果</span>
+      <span class="empty-hint">查询没有返回任何行。</span>
+    </div>
+  </main>
+</div>
+<script>/*@@BRIDGE@@*/</script>
+<script>
+(function () {
+  'use strict';
+
+  var state = {
+    input: {},
+    columns: [],
+    rows: [],
+    rowCount: 0,
+    execMs: 0,
+    truncated: false,
+    limit: 0,
+    page: 1,
+    pageSize: 100,
+    loadingMore: false,
+    hasResult: false
+  };
+
+  var titleEl = document.getElementById('title');
+  var subtitleEl = document.getElementById('subtitle');
+  var chipsEl = document.getElementById('stat-chips');
+  var bannerEl = document.getElementById('banner');
+  var loadingEl = document.getElementById('loading');
+  var toolbarEl = document.getElementById('toolbar');
+  var rangeEl = document.getElementById('range-info');
+  var pageSizeEl = document.getElementById('page-size');
+  var loadMoreEl = document.getElementById('load-more');
+  var tableWrapEl = document.getElementById('table-wrap');
+  var headRowEl = document.getElementById('head-row');
+  var bodyEl = document.getElementById('body');
+  var pagerEl = document.getElementById('pager');
+  var pageInfoEl = document.getElementById('page-info');
+  var prevEl = document.getElementById('prev-page');
+  var nextEl = document.getElementById('next-page');
+  var emptyEl = document.getElementById('empty');
+
+  var NUMERIC_TYPE = /int|decimal|numeric|float|double|real|money|serial|number|long|short|byte/i;
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function isObj(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  function textOf(value) {
+    if (value === null || value === undefined) return '';
+    return String(value);
+  }
+
+  function showBanner(message) {
+    bannerEl.textContent = '';
+    if (!message) return;
+    var box = el('div', 'error-banner');
+    box.appendChild(el('span', 'error-tag', '错误'));
+    box.appendChild(el('span', '', message));
+    bannerEl.appendChild(box);
+    window.McpApp.setSize();
+  }
+
+  function contentText(result) {
+    if (!result || !Array.isArray(result.content)) return '';
+    var parts = [];
+    result.content.forEach(function (item) {
+      if (item && item.type === 'text' && typeof item.text === 'string') parts.push(item.text);
+    });
+    return parts.join('\n').trim();
+  }
+
+  function resultError(result) {
+    if (!result) return '';
+    var text = contentText(result);
+    if (result.isError) return text || '工具执行失败';
+    if (text && /^error\s*:/i.test(text)) return text;
+    var data = isObj(result.structuredContent) ? result.structuredContent : null;
+    if (data && data.success === false) return textOf(data.error) || text || '工具执行失败';
+    return '';
+  }
+
+  function unwrap(data) {
+    if (isObj(data) && data.success === false) return data;
+    if (isObj(data) && isObj(data.data) && Array.isArray(data.data.columns)) return data.data;
+    return data;
+  }
+
+  function addChip(label, value, title) {
+    var chip = el('span', 'chip');
+    if (title) chip.title = title;
+    chip.appendChild(el('span', 'chip-label', label));
+    chip.appendChild(el('span', 'chip-value', value));
+    chipsEl.appendChild(chip);
+  }
+
+  function formatMs(ms) {
+    var n = Number(ms);
+    if (!isFinite(n)) return '—';
+    return (n < 10 ? n.toFixed(2) : n.toFixed(1)) + ' ms';
+  }
+
+  function renderHeader() {
+    var input = state.input || {};
+    var ds = textOf(input.datasource_name);
+    var db = textOf(input.database);
+    var sql = textOf(input.sql);
+    var context = [ds, db].filter(Boolean).join(' · ');
+    var detail = context && sql ? context + ' · ' + sql : (context || sql);
+    titleEl.textContent = '查询结果';
+    subtitleEl.textContent = state.hasResult
+      ? (detail || '查询完成')
+      : (detail || 'SQL 已提交，等待结果…');
+    subtitleEl.title = sql || detail;
+
+    chipsEl.textContent = '';
+    addChip('行数', state.rowCount || state.rows.length);
+    addChip('耗时', formatMs(state.execMs));
+    addChip('limit', state.limit || Number(input.limit) || '—');
+
+    if (state.truncated) {
+      var badge = el('span', 'badge badge--warn', '已截断');
+      badge.title = '服务端按 limit 截断了结果，可点击“加载更多”继续获取';
+      chipsEl.appendChild(badge);
+    }
+  }
+
+  function numericColumn(col) {
+    return !!(col && NUMERIC_TYPE.test(textOf(col.type)));
+  }
+
+  function stringifyValue(value) {
+    try {
+      var text = JSON.stringify(value);
+      return text === undefined ? String(value) : text;
+    } catch (err) {
+      return String(value);
+    }
+  }
+
+  function makeExpandable(className, text, titleText) {
+    var span = el('span', className, text);
+    span.title = titleText || text;
+    span.tabIndex = 0;
+    span.setAttribute('role', 'button');
+    span.setAttribute('aria-expanded', 'false');
+    return span;
+  }
+
+  function buildCell(value, numeric) {
+    var td = el('td', numeric ? 'num' : '');
+    if (value === null || value === undefined) {
+      td.appendChild(el('span', 'null', 'NULL'));
+      return td;
+    }
+    if (typeof value === 'number') {
+      td.classList.add('num');
+      td.textContent = String(value);
+      return td;
+    }
+    if (typeof value === 'boolean') {
+      td.textContent = value ? 'true' : 'false';
+      return td;
+    }
+    if (typeof value === 'object') {
+      var json = stringifyValue(value);
+      var jsonSpan = makeExpandable('cell-text is-json', json, json.slice(0, 2000));
+      if (json.length > 60) jsonSpan.className = 'cell-text is-json is-long';
+      td.appendChild(jsonSpan);
+      return td;
+    }
+    var text = String(value);
+    if (text.length > 40 || text.indexOf('\n') !== -1) {
+      var span = makeExpandable('cell-text is-long', text, text.slice(0, 2000));
+      td.appendChild(span);
+    } else {
+      td.textContent = text;
+    }
+    return td;
+  }
+
+  function pageCount() {
+    return Math.max(1, Math.ceil(state.rows.length / state.pageSize));
+  }
+
+  function renderTable() {
+    headRowEl.textContent = '';
+    bodyEl.textContent = '';
+
+    state.columns.forEach(function (col) {
+      var th = el('th');
+      th.title = (textOf(col.name) || '列') + ' · ' + (textOf(col.type) || 'unknown');
+      th.appendChild(el('span', 'th-name', textOf(col.name) || '列'));
+      th.appendChild(el('span', 'th-type', textOf(col.type) || 'unknown'));
+      headRowEl.appendChild(th);
+    });
+
+    var pages = pageCount();
+    if (state.page > pages) state.page = pages;
+    if (state.page < 1) state.page = 1;
+    var start = (state.page - 1) * state.pageSize;
+    var slice = state.rows.slice(start, start + state.pageSize);
+
+    var numericFlags = state.columns.map(numericColumn);
+    slice.forEach(function (row) {
+      var tr = el('tr');
+      for (var i = 0; i < state.columns.length; i += 1) {
+        tr.appendChild(buildCell(row ? row[i] : null, numericFlags[i]));
+      }
+      bodyEl.appendChild(tr);
+    });
+
+    var end = Math.min(state.rows.length, start + slice.length);
+    rangeEl.textContent = state.rows.length
+      ? '显示第 ' + (start + 1) + '–' + end + ' 行，共 ' + state.rows.length + ' 行'
+      : '';
+    pageInfoEl.textContent = '共 ' + state.rows.length + ' 行 · 第 ' + state.page + ' / ' + pages + ' 页';
+    prevEl.disabled = state.page <= 1;
+    nextEl.disabled = state.page >= pages;
+  }
+
+  function render() {
+    renderHeader();
+
+    if (!state.hasResult) {
+      toolbarEl.classList.add('hidden');
+      tableWrapEl.classList.add('hidden');
+      pagerEl.classList.add('hidden');
+      emptyEl.classList.add('hidden');
+      loadingEl.classList.remove('hidden');
+      window.McpApp.setSize();
+      return;
+    }
+
+    var isEmpty = state.rows.length === 0;
+    toolbarEl.classList.toggle('hidden', isEmpty);
+    tableWrapEl.classList.toggle('hidden', isEmpty);
+    pagerEl.classList.toggle('hidden', isEmpty);
+    emptyEl.classList.toggle('hidden', !isEmpty);
+    if (isEmpty) {
+      emptyEl.querySelector('.empty-hint').textContent = state.columns.length
+        ? '查询没有返回任何行。'
+        : '工具没有返回可解析的查询结果。';
+    }
+
+    if (!isEmpty) {
+      renderTable();
+      var canLoadMore = state.truncated && (state.limit || 0) < 10000;
+      loadMoreEl.classList.toggle('hidden', !canLoadMore);
+      if (!state.loadingMore) {
+        loadMoreEl.disabled = false;
+        loadMoreEl.textContent = canLoadMore ? '加载更多' : '已全部加载';
+      }
+    } else {
+      loadMoreEl.classList.add('hidden');
+    }
+
+    window.McpApp.setSize();
+  }
+
+  function applyData(data, isLoadMore) {
+    var cols = Array.isArray(data.columns) ? data.columns : state.columns;
+    var rows = Array.isArray(data.rows) ? data.rows : [];
+    state.columns = cols;
+    /* Load more re-runs the query with a larger limit, so the result already
+       contains earlier rows; replacing avoids duplicating them. */
+    state.rows = rows;
+    if (typeof data.row_count === 'number') state.rowCount = data.row_count;
+    else state.rowCount = state.rows.length;
+    if (typeof data.execution_time_ms === 'number') state.execMs = data.execution_time_ms;
+    state.truncated = !!data.truncated;
+    if (typeof data.limit === 'number' && data.limit > 0) state.limit = data.limit;
+    if (isLoadMore) {
+      state.input.limit = state.limit || state.input.limit;
+    } else {
+      state.page = 1;
+    }
+  }
+
+  function handleResult(result, isLoadMore) {
+    var error = resultError(result);
+    if (error) {
+      showBanner(error);
+      if (!isLoadMore) {
+        state.hasResult = true;
+        state.rows = [];
+        state.columns = [];
+        render();
+      }
+      return false;
+    }
+    showBanner('');
+    var data = unwrap(window.McpApp.extractData(result));
+    if (!isObj(data)) data = {};
+    applyData(data, isLoadMore);
+    state.hasResult = true;
+    return true;
+  }
+
+  function setLoadingMore(loading) {
+    state.loadingMore = loading;
+    loadMoreEl.disabled = loading;
+    loadMoreEl.textContent = '';
+    if (loading) {
+      loadMoreEl.appendChild(el('span', 'spinner'));
+      loadMoreEl.appendChild(document.createTextNode(' 加载中…'));
+    } else {
+      loadMoreEl.textContent = '加载更多';
+    }
+  }
+
+  function loadMore() {
+    if (state.loadingMore) return;
+    var current = Number(state.input.limit) || state.rows.length || 100;
+    var next = Math.min(current * 2, 10000);
+    if (next <= current) {
+      state.truncated = false;
+      render();
+      return;
+    }
+    var savedTableTop = tableWrapEl.scrollTop;
+    var savedWindowY = window.scrollY;
+    setLoadingMore(true);
+    window.McpApp.setSize();
+
+    var args = Object.assign({}, state.input, { limit: next });
+    window.McpApp.callTool('execute_query', args).then(function (result) {
+      var ok = handleResult(result, true);
+      state.input.limit = state.limit || next;
+      setLoadingMore(false);
+      render();
+      if (ok) {
+        window.requestAnimationFrame(function () {
+          window.requestAnimationFrame(function () {
+            tableWrapEl.scrollTop = savedTableTop;
+            window.scrollTo(0, savedWindowY);
+          });
+        });
+      }
+    }).catch(function (err) {
+      setLoadingMore(false);
+      render();
+      showBanner('加载更多失败: ' + (err && err.message ? err.message : String(err)));
+    });
+  }
+
+  prevEl.addEventListener('click', function () {
+    if (state.page > 1) {
+      state.page -= 1;
+      renderTable();
+      tableWrapEl.scrollTop = 0;
+      window.McpApp.setSize();
+    }
+  });
+
+  nextEl.addEventListener('click', function () {
+    if (state.page < pageCount()) {
+      state.page += 1;
+      renderTable();
+      tableWrapEl.scrollTop = 0;
+      window.McpApp.setSize();
+    }
+  });
+
+  pageSizeEl.addEventListener('change', function () {
+    var size = parseInt(pageSizeEl.value, 10);
+    state.pageSize = size === 50 || size === 200 ? size : 100;
+    state.page = 1;
+    renderTable();
+    tableWrapEl.scrollTop = 0;
+    window.McpApp.setSize();
+  });
+
+  loadMoreEl.addEventListener('click', loadMore);
+
+  bodyEl.addEventListener('click', function (event) {
+    var target = event.target && event.target.closest ? event.target.closest('.cell-text.is-long') : null;
+    if (!target) return;
+    var expanded = target.classList.toggle('expanded');
+    target.setAttribute('aria-expanded', String(expanded));
+    window.McpApp.setSize();
+  });
+
+  bodyEl.addEventListener('keydown', function (event) {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    var target = event.target && event.target.closest ? event.target.closest('.cell-text.is-long') : null;
+    if (!target) return;
+    event.preventDefault();
+    var expanded = target.classList.toggle('expanded');
+    target.setAttribute('aria-expanded', String(expanded));
+    window.McpApp.setSize();
+  });
+
+  window.McpApp.onToolInput(function (params) {
+    var args = params && isObj(params.arguments) ? params.arguments : (isObj(params) ? params : {});
+    state.input = args;
+    if (typeof args.limit === 'number' && args.limit > 0) state.limit = args.limit;
+    renderHeader();
+    window.McpApp.setSize();
+  });
+
+  window.McpApp.onToolResult(function (result) {
+    loadingEl.classList.add('hidden');
+    handleResult(result, false);
+    render();
+  });
+
+  window.McpApp.onToolCancelled(function () {
+    loadingEl.classList.add('hidden');
+    state.hasResult = true;
+    state.rows = [];
+    showBanner('查询已取消。');
+    render();
+  });
+
+  renderHeader();
+
+  window.McpApp.init({ name: 'adb-link-query-result', version: '1.0.0' })
+    .catch(function (err) {
+      loadingEl.classList.add('hidden');
+      state.hasResult = true;
+      showBanner('无法连接到 MCP Apps 宿主: ' + (err && err.message ? err.message : String(err)));
+      render();
+    });
+})();
+</script>
+</body>
+</html>

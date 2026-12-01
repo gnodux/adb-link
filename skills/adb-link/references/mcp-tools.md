@@ -109,9 +109,31 @@ Retrieve the result of a completed async query.
   - `query_id` (string, required)
 - **Returns**: `{success: true, data: {columns, rows, row_count}}`
 
+## Management tools (admin, app-only)
+
+The tools below never reach the model: they carry `_meta.ui.visibility: ["app"]`,
+are omitted from non-admin `tools/list` and initialize instructions, and
+`tools/call` returns `forbidden: admin privileges required` unless the caller
+holds an admin grant (`admin: true` on a permission document). Use
+`open_datasource_admin` to open the admin console app and submit forms over the
+bridge; passwords stay in the app and are masked as `***` in listings.
+
+## open_datasource_admin
+
+Admin-only, model-visible entry point bound to `ui://adb-link/admin.html`.
+
+- **Parameters**: none
+- **Returns**: `{success: true, admin_ui: "ui://adb-link/admin.html"}`
+
+## list_datasources_admin / list_tools_admin
+
+Admin-only, app-only listings for the admin console. Datasource passwords and
+sensitive option values are returned as `***`.
+
 ## register_datasource
 
-Dynamically register a new datasource. Connection is validated before persisting.
+Dynamically register a new datasource. Connection is validated before persisting
+(atomic write, file mode `0600`); validation errors are redacted.
 
 - **Parameters**:
   - `name` (string, required) — unique identifier

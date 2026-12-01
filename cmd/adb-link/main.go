@@ -20,7 +20,7 @@ import (
 	"github.com/gnodux/adb-link/internal/services"
 )
 
-const version = "1.0.15"
+const version = "1.0.19"
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "Usage: adb-link <command>")
@@ -79,12 +79,15 @@ func runAll() {
 	defer container.Stop()
 
 	mcpServer := mcp.NewServer("adb-link", version)
+	mcpServer.SetAdminChecker(container.PermissionService.IsAdmin)
 	mcp.RegisterCoreTools(mcpServer, container)
 	mcp.RegisterDynamicTools(mcpServer, container)
+	mcp.RegisterUIApps(mcpServer)
+	wireServerMeta(mcpServer, container)
 
-	// Notify MCP clients when configs change (hot-reload).
+	// Re-register YAML-configured tools when configs change (hot-reload).
 	container.ConfigService.AddReloadCallback(func() {
-		mcpServer.NotifyToolListChanged()
+		mcp.RegisterDynamicTools(mcpServer, container)
 	})
 
 	router := api.NewRouterWithMCP(container, mcpServer.HTTPHandler())
@@ -156,12 +159,15 @@ func runMCP() {
 	defer container.Stop()
 
 	mcpServer := mcp.NewServer("adb-link", version)
+	mcpServer.SetAdminChecker(container.PermissionService.IsAdmin)
 	mcp.RegisterCoreTools(mcpServer, container)
 	mcp.RegisterDynamicTools(mcpServer, container)
+	mcp.RegisterUIApps(mcpServer)
+	wireServerMeta(mcpServer, container)
 
-	// Notify MCP clients when configs change (hot-reload).
+	// Re-register YAML-configured tools when configs change (hot-reload).
 	container.ConfigService.AddReloadCallback(func() {
-		mcpServer.NotifyToolListChanged()
+		mcp.RegisterDynamicTools(mcpServer, container)
 	})
 
 	ctx, cancel := signalContext()
@@ -172,6 +178,20 @@ func runMCP() {
 		slog.Error("mcp stdio error", "err", err)
 		os.Exit(1)
 	}
+}
+
+// wireServerMeta attaches the configurable server metadata and the generated
+// instructions to the MCP initialize response. The provider is evaluated on
+// every initialize call, so config hot-reloads reach new sessions.
+func wireServerMeta(mcpServer *mcp.Server, container *services.Container) {
+	mcpServer.SetMetaProvider(func() (string, string) {
+		return mcp.ComposeInstructions(
+			container.ConfigService.ServerMeta(),
+			version,
+			container.ConfigService.ListDatasources(),
+			mcpServer.ToolSnapshot(),
+		)
+	})
 }
 
 func waitForSignal() {
