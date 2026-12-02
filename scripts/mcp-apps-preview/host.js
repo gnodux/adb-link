@@ -236,6 +236,23 @@
     return copy;
   }
 
+  function mergeOptions(base, incoming) {
+    var out = JSON.parse(JSON.stringify(base || {}));
+    Object.keys(incoming || {}).forEach(function (key) {
+      var value = incoming[key];
+      if (/pass|secret|token|key|credential|auth/i.test(key) && value === '***' &&
+          Object.prototype.hasOwnProperty.call(out, key)) {
+        return;
+      }
+      if (isObj(value) && isObj(out[key])) {
+        out[key] = mergeOptions(out[key], value);
+      } else {
+        out[key] = JSON.parse(JSON.stringify(value));
+      }
+    });
+    return out;
+  }
+
   function callAdminTool(name, args) {
     if (name === 'list_datasources_admin') return adminResult(state.admin.datasources);
     if (name === 'list_tools_admin') return adminResult(state.admin.tools);
@@ -266,6 +283,31 @@
       return adminResult({ success: true, name: args.name });
     }
 
+    if (name === 'update_datasource') {
+      var dsIndex = -1;
+      state.admin.datasources.forEach(function (d, i) { if (d.name === args.name) dsIndex = i; });
+      if (dsIndex < 0) return adminError('datasource ' + args.name + ' not found');
+      var old = state.admin.datasources[dsIndex];
+      var incoming = isObj(args.connection) ? JSON.parse(JSON.stringify(args.connection)) : {};
+      if (!incoming.password || incoming.password === '***') {
+        incoming.password = old.connection ? old.connection.password : '';
+      }
+      var nextOptions = isObj(args.options) ? mergeOptions(old.options || {}, args.options) : old.options;
+      var updated = {
+        kind: 'datasource',
+        name: old.name,
+        type: String(args.type || old.type || ''),
+        description: String(args.description || ''),
+        shadow: old.shadow,
+        enable: old.enable,
+        connection: incoming,
+        options: nextOptions
+      };
+      state.admin.datasources[dsIndex] = maskSecrets(updated);
+      log('out', 'mock 更新数据源 ' + old.name);
+      return adminResult({ success: true, name: old.name, persisted_to: '/preview/datasource-' + old.name + '.yaml' });
+    }
+
     if (name === 'register_tool') {
       if (!args.name) return adminError('name is required');
       if (!state.admin.datasources.some(function (d) { return d.name === args.datasource; })) {
@@ -288,6 +330,29 @@
       return adminResult({ success: true, name: tool.name, persisted_to: '/preview/tool-' + tool.name + '.yaml' });
     }
 
+    if (name === 'update_tool') {
+      var toolIndex = -1;
+      state.admin.tools.forEach(function (t, i) { if (t.name === args.name) toolIndex = i; });
+      if (toolIndex < 0) return adminError('tool ' + args.name + ' not found');
+      if (!state.admin.datasources.some(function (d) { return d.name === args.datasource; })) {
+        return adminError('datasource ' + args.datasource + ' not found');
+      }
+      var oldTool = state.admin.tools[toolIndex];
+      state.admin.tools[toolIndex] = {
+        kind: 'tool',
+        name: oldTool.name,
+        description: String(args.description || ''),
+        datasource: String(args.datasource || ''),
+        database: String(args.database || ''),
+        template: String(args.template || ''),
+        enable: oldTool.enable,
+        parameters: oldTool.parameters,
+        input_schema: args.input_schema || oldTool.input_schema
+      };
+      log('out', 'mock 更新工具 ' + oldTool.name);
+      return adminResult({ success: true, name: oldTool.name, persisted_to: '/preview/tool-' + oldTool.name + '.yaml' });
+    }
+
     if (name === 'unregister_tool') {
       var n = state.admin.tools.length;
       state.admin.tools = state.admin.tools.filter(function (t) { return t.name !== args.name; });
@@ -306,8 +371,10 @@
     list_datasources_admin: true,
     list_tools_admin: true,
     register_datasource: true,
+    update_datasource: true,
     unregister_datasource: true,
     register_tool: true,
+    update_tool: true,
     unregister_tool: true,
     open_datasource_admin: true
   };
@@ -599,7 +666,7 @@
   });
 
   function loadAdminFixtures() {
-    Promise.all([
+    return Promise.all([
       loadMock('admin_datasources.json').catch(function () { return []; }),
       loadMock('admin_tools.json').catch(function () { return []; })
     ]).then(function (parts) {
@@ -610,7 +677,11 @@
 
   applyTheme(state.theme);
   stageTitle.textContent = APPS[state.app].title;
-  loadPage(state.app);
-  loadAdminFixtures();
   renderLog();
+  // Load admin fixtures before booting the page: the admin App calls
+  // list_datasources_admin/list_tools_admin during its own init, so a race
+  // here would render an empty console.
+  loadAdminFixtures().then(function () {
+    loadPage(state.app);
+  });
 }());

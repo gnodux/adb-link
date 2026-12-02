@@ -39,7 +39,7 @@ func RegisterCoreTools(srv *Server, c *services.Container) {
 				filtered = append(filtered, ds)
 			}
 		}
-		return jsonString(filtered)
+		return jsonString(map[string]any{"datasources": filtered})
 	})
 
 	// list_databases
@@ -276,18 +276,9 @@ func RegisterCoreTools(srv *Server, c *services.Container) {
 		AppOnly:   true,
 		Meta:      appOnlyMeta(),
 	}, func(ctx context.Context, args map[string]any) (string, error) {
-		var schemaBytes []byte
-		switch v := args["input_schema"].(type) {
-		case string:
-			schemaBytes = []byte(v)
-		case map[string]any:
-			b, err := json.Marshal(v)
-			if err != nil {
-				return "", fmt.Errorf("invalid input_schema: %w", err)
-			}
-			schemaBytes = b
-		default:
-			return "", fmt.Errorf("input_schema must be a JSON Schema object")
+		schemaBytes, err := parseInputSchemaArg(args)
+		if err != nil {
+			return "", err
 		}
 		tool := &models.ToolConfig{
 			Kind:        "tool",
@@ -303,6 +294,44 @@ func RegisterCoreTools(srv *Server, c *services.Container) {
 			return "", err
 		}
 		RegisterDynamicTool(srv, c, tool)
+		return jsonString(map[string]any{"success": true, "name": tool.Name, "persisted_to": filePath})
+	})
+
+	// update_tool (admin, app-only)
+	srv.RegisterTool(Tool{
+		Name:        "update_tool",
+		Description: "Admin only: update a registered query tool in place and re-register it.",
+		InputSchema: schemaObject(map[string]any{
+			"name":         prop("string", "Tool name (immutable identifier)"),
+			"description":  prop("string", "Tool description"),
+			"datasource":   prop("string", "Associated datasource name"),
+			"template":     prop("string", "SQL/DSL template, use :param_name as parameter placeholders"),
+			"database":     propWithDefault("string", "Target database", ""),
+			"input_schema": prop("object", "JSON Schema object defining the tool's input parameters (type, properties, required)"),
+		}, []string{"name", "description", "datasource", "template", "input_schema"}),
+		AdminOnly: true,
+		AppOnly:   true,
+		Meta:      appOnlyMeta(),
+	}, func(ctx context.Context, args map[string]any) (string, error) {
+		schemaBytes, err := parseInputSchemaArg(args)
+		if err != nil {
+			return "", err
+		}
+		tool := &models.ToolConfig{
+			Name:        stringArg(args, "name"),
+			Description: stringArg(args, "description"),
+			Datasource:  stringArg(args, "datasource"),
+			Database:    stringArg(args, "database"),
+			Template:    stringArg(args, "template"),
+			InputSchema: schemaBytes,
+		}
+		filePath, err := c.AdminService.UpdateTool(ctx, tool)
+		if err != nil {
+			return "", err
+		}
+		if updated, err := c.ConfigService.GetTool(tool.Name); err == nil {
+			RegisterDynamicTool(srv, c, updated)
+		}
 		return jsonString(map[string]any{"success": true, "name": tool.Name, "persisted_to": filePath})
 	})
 
@@ -340,15 +369,9 @@ func RegisterCoreTools(srv *Server, c *services.Container) {
 		AppOnly:   true,
 		Meta:      appOnlyMeta(),
 	}, func(ctx context.Context, args map[string]any) (string, error) {
-		var conn models.ConnectionConfig
-		switch v := args["connection"].(type) {
-		case map[string]any:
-			b, _ := json.Marshal(v)
-			_ = json.Unmarshal(b, &conn)
-		case string:
-			_ = json.Unmarshal([]byte(v), &conn)
-		default:
-			return "", fmt.Errorf("connection must be an object")
+		conn, err := parseConnectionArg(args)
+		if err != nil {
+			return "", err
 		}
 		var options map[string]any
 		if v, ok := args["options"].(map[string]any); ok {
@@ -363,6 +386,43 @@ func RegisterCoreTools(srv *Server, c *services.Container) {
 			Options:     options,
 		}
 		filePath, err := c.AdminService.RegisterDatasource(ctx, cfg)
+		if err != nil {
+			return "", err
+		}
+		return jsonString(map[string]any{"success": true, "name": cfg.Name, "persisted_to": filePath})
+	})
+
+	// update_datasource (admin, app-only)
+	srv.RegisterTool(Tool{
+		Name:        "update_datasource",
+		Description: "Admin only: update a datasource in place; blank secrets keep the stored values.",
+		InputSchema: schemaObject(map[string]any{
+			"name":        prop("string", "Datasource name (immutable identifier)"),
+			"type":        prop("string", "Database type: mysql, postgresql, sqlite, clickhouse, mssql, elasticsearch, hive, gaussdb, redis, mongodb, milvus, oracle, tidb"),
+			"description": propWithDefault("string", "Datasource description", ""),
+			"connection":  prop("object", "Connection config: {host, port, username, password, default_database, path}"),
+			"options":     prop("object", "Additional options (pool_size, etc.)"),
+		}, []string{"name", "type", "connection"}),
+		AdminOnly: true,
+		AppOnly:   true,
+		Meta:      appOnlyMeta(),
+	}, func(ctx context.Context, args map[string]any) (string, error) {
+		conn, err := parseConnectionArg(args)
+		if err != nil {
+			return "", err
+		}
+		var options map[string]any
+		if v, ok := args["options"].(map[string]any); ok {
+			options = v
+		}
+		cfg := &models.DatasourceConfig{
+			Name:        stringArg(args, "name"),
+			Type:        models.DatabaseType(stringArg(args, "type")),
+			Description: stringArg(args, "description"),
+			Connection:  conn,
+			Options:     options,
+		}
+		filePath, err := c.AdminService.UpdateDatasource(ctx, cfg)
 		if err != nil {
 			return "", err
 		}
@@ -472,6 +532,42 @@ func RegisterDynamicTool(srv *Server, c *services.Container, tool *models.ToolCo
 }
 
 // helpers
+
+func parseConnectionArg(args map[string]any) (models.ConnectionConfig, error) {
+	var conn models.ConnectionConfig
+	switch v := args["connection"].(type) {
+	case map[string]any:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return conn, fmt.Errorf("invalid connection: %w", err)
+		}
+		if err := json.Unmarshal(b, &conn); err != nil {
+			return conn, fmt.Errorf("invalid connection: %w", err)
+		}
+	case string:
+		if err := json.Unmarshal([]byte(v), &conn); err != nil {
+			return conn, fmt.Errorf("invalid connection: %w", err)
+		}
+	default:
+		return conn, fmt.Errorf("connection must be an object")
+	}
+	return conn, nil
+}
+
+func parseInputSchemaArg(args map[string]any) ([]byte, error) {
+	switch v := args["input_schema"].(type) {
+	case string:
+		return []byte(v), nil
+	case map[string]any:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid input_schema: %w", err)
+		}
+		return b, nil
+	default:
+		return nil, fmt.Errorf("input_schema must be a JSON Schema object")
+	}
+}
 
 func schemaObject(props map[string]any, required []string) map[string]any {
 	if props == nil {

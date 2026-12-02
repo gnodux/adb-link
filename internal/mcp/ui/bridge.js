@@ -78,30 +78,12 @@
     queue = [];
   }
 
+  /* Keep host context for callers, but never apply host theme or CSS
+     variables: these apps use a fixed light design and must stay readable
+     when the host is in dark mode. */
   function applyHostContext(context) {
     if (!isObject(context)) return;
     hostContext = Object.assign({}, hostContext, context);
-
-    var theme = context.theme;
-    if (theme === 'dark' || theme === 'light') {
-      document.documentElement.setAttribute('data-theme', theme);
-    } else if (theme === 'system') {
-      document.documentElement.removeAttribute('data-theme');
-    }
-
-    var variables = context.styles && context.styles.variables;
-    if (isObject(variables)) {
-      Object.keys(variables).forEach(function (key) {
-        var value = variables[key];
-        if (typeof value === 'string' || typeof value === 'number') {
-          try {
-            document.documentElement.style.setProperty(key, String(value));
-          } catch (err) {
-            /* Ignore invalid custom property names. */
-          }
-        }
-      });
-    }
   }
 
   function deliver(key, params) {
@@ -233,15 +215,15 @@
   function init(options) {
     if (initPromise) return initPromise;
     options = options || {};
-    var clientInfo = {
+    var appInfo = {
       name: options.name || 'adb-link-app',
       version: options.version || '0.0.0'
     };
 
     initPromise = request('ui/initialize', {
       protocolVersion: PROTOCOL_VERSION,
-      appCapabilities: {},
-      clientInfo: clientInfo
+      appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] },
+      appInfo: appInfo
     }).then(function (result) {
       var context = isObject(result) && isObject(result.hostContext) ? result.hostContext : {};
       applyHostContext(context);

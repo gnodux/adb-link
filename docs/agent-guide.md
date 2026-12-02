@@ -251,6 +251,8 @@ Once installed, adb-link exposes these tools via MCP:
 | `explain_query` | Get SQL execution plan |
 | `submit_async_query` | Submit long-running query |
 | `register_datasource` | Add a new database connection |
+| `update_datasource` | Edit an existing connection (name immutable) |
 | `register_tool` | Create parameterized query tools |
+| `update_tool` | Edit an existing query tool (name immutable) |
 
 See [MCP Tools](mcp-tools) for full parameter reference.

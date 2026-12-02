@@ -145,10 +145,17 @@ func (s *Server) makeSDKHandler(tool Tool, handler ToolHandler) sdkmcp.ToolHandl
 		}
 		// Only UI-rendering tools (resourceUri binding) emit structuredContent;
 		// visibility-only admin metadata must not change the result shape.
-		if uiResourceURI(tool.Meta) != "" {
+		if uri := uiResourceURI(tool.Meta); uri != "" {
+			// Echo the binding on the result too; spec hosts read tools/list,
+			// but some clients only inspect the tool result.
+			res.Meta = sdkmcp.Meta{"ui": map[string]any{"resourceUri": uri}}
 			var structured any
 			if json.Unmarshal([]byte(out), &structured) == nil {
-				res.StructuredContent = structured
+				// MCP requires structuredContent to be a JSON object; arrays
+				// break hosts that validate the result shape.
+				if _, isObject := structured.(map[string]any); isObject {
+					res.StructuredContent = structured
+				}
 			}
 		}
 		return res, nil

@@ -251,6 +251,8 @@ export PATH="$HOME/.local/bin:$PATH"
 | `explain_query` | 获取 SQL 执行计划 |
 | `submit_async_query` | 提交长时间运行的查询 |
 | `register_datasource` | 添加新的数据库连接 |
+| `update_datasource` | 编辑已有连接（名称不可改） |
 | `register_tool` | 创建参数化查询工具 |
+| `update_tool` | 编辑已有查询工具（名称不可改） |
 
 完整参数参考见 [MCP 工具](mcp-tools)。

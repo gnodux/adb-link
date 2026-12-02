@@ -11,13 +11,14 @@ degrade into model-visible tool calls.
 | `ui://adb-link/datasources.html` | `list_datasources` | Datasource cards with type badges, `server_info` (version, sql_mode, timezone, extensions), search filter |
 | `ui://adb-link/query-result.html` | `execute_query` | Paginated result table, column types, truncation indicator, "load more" |
 | `ui://adb-link/explain-plan.html` | `explain_query` | Execution plan tree with risk highlighting (MySQL, PostgreSQL, SQLite, ClickHouse, TiDB, MSSQL) |
-| `ui://adb-link/admin.html` | `open_datasource_admin` | Admin console: datasource/tool lists, create and delete forms, credentials submitted over the bridge |
+| `ui://adb-link/admin.html` | `open_datasource_admin` | Admin console: datasource/tool tabs, card grids, create/edit dialogs, credentials submitted over the bridge |
 
 ## Admin console
 
-Management tools (`register_datasource`, `unregister_datasource`,
-`register_tool`, `unregister_tool`, `list_datasources_admin`,
-`list_tools_admin`) carry `_meta.ui.visibility: ["app"]` and `AdminOnly`. The
+Management tools (`register_datasource`, `update_datasource`,
+`unregister_datasource`, `register_tool`, `update_tool`, `unregister_tool`,
+`list_datasources_admin`, `list_tools_admin`) carry
+`_meta.ui.visibility: ["app"]` and `AdminOnly`. The
 server hides them from non-admin `tools/list`, omits them from initialize
 instructions, and rejects non-admin `tools/call` with `forbidden: admin
 privileges required`. Admins see them in `tools/list` (marked `cacheScope:

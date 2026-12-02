@@ -142,6 +142,9 @@ func TestCallToolTextStructuredAndError(t *testing.T) {
 	if plain.IsError || plain.StructuredContent != nil {
 		t.Fatalf("plain result = %+v", plain)
 	}
+	if _, hasUI := plain.Meta["ui"]; hasUI {
+		t.Fatalf("plain result must not carry ui meta: %#v", plain.Meta)
+	}
 	if text := textContent(t, plain); text != `{"ok":true}` {
 		t.Fatalf("plain text = %q", text)
 	}
@@ -152,6 +155,10 @@ func TestCallToolTextStructuredAndError(t *testing.T) {
 	}
 	if ui.StructuredContent == nil {
 		t.Fatal("missing structuredContent")
+	}
+	metaUI, ok := ui.Meta["ui"].(map[string]any)
+	if !ok || metaUI["resourceUri"] != "ui://adb-link/query-result.html" {
+		t.Fatalf("result _meta = %#v", ui.Meta)
 	}
 	if text := textContent(t, ui); !strings.Contains(text, `"columns"`) {
 		t.Fatalf("text fallback missing: %q", text)
@@ -210,6 +217,27 @@ func TestResourcesListAndRead(t *testing.T) {
 		if !strings.Contains(c.Text, "<!DOCTYPE html>") {
 			t.Fatalf("%s is not an HTML document", app.URI)
 		}
+		if !strings.Contains(c.Text, "appInfo") || !strings.Contains(c.Text, "availableDisplayModes") {
+			t.Fatalf("%s is missing the ui/initialize fields", app.URI)
+		}
+		if strings.Contains(c.Text, `data-theme="dark"`) {
+			t.Fatalf("%s must stay on the fixed light theme", app.URI)
+		}
+		if app.URI == "ui://adb-link/admin.html" {
+			for _, want := range []string{
+				"update_datasource",
+				"update_tool",
+				"<dialog",
+				"backdrop-filter",
+				`role="tablist"`,
+				`data-tab-panel="datasources"`,
+				`data-tab-panel="tools"`,
+			} {
+				if !strings.Contains(c.Text, want) {
+					t.Errorf("admin app missing %q", want)
+				}
+			}
+		}
 	}
 }
 
@@ -232,6 +260,28 @@ func TestUIToolStructuredContent(t *testing.T) {
 		t.Fatalf("structuredContent = %#v", res.StructuredContent)
 	}
 	if text := textContent(t, res); !strings.Contains(text, `"columns"`) {
+		t.Fatalf("text fallback = %q", text)
+	}
+}
+
+func TestUIToolArrayStructuredContentOmitted(t *testing.T) {
+	srv := NewServer("adb-link", "1.0.0")
+	srv.RegisterTool(Tool{
+		Name:        "ui_array",
+		InputSchema: schemaObject(nil, nil),
+		Meta:        uiMeta("ui://adb-link/datasources.html"),
+	}, func(context.Context, map[string]any) (string, error) {
+		return `[{"name":"a"}]`, nil
+	})
+	session := connectTestClient(t, srv)
+	res, err := session.CallTool(context.Background(), &sdkmcp.CallToolParams{Name: "ui_array"})
+	if err != nil {
+		t.Fatalf("call: %v", err)
+	}
+	if res.StructuredContent != nil {
+		t.Fatalf("array structuredContent must be omitted, got %#v", res.StructuredContent)
+	}
+	if text := textContent(t, res); !strings.Contains(text, `"name":"a"`) {
 		t.Fatalf("text fallback = %q", text)
 	}
 }

@@ -25,13 +25,15 @@ ADB-Link 实现了 [Model Context Protocol (MCP)](https://modelcontextprotocol.i
 
 **响应：**
 ```json
-[
-  {
-    "name": "my-postgres",
-    "type": "postgresql",
-    "description": "Production PostgreSQL"
-  }
-]
+{
+  "datasources": [
+    {
+      "name": "my-postgres",
+      "type": "postgresql",
+      "description": "Production PostgreSQL"
+    }
+  ]
+}
 ```
 
 ---
@@ -210,6 +212,24 @@ bridge 提交密码，凭据不经过模型。REST 管理端点执行同样的�
 
 ---
 
+### update_tool
+
+原地更新已有动态工具。名称不可修改；未提交的旧版 `parameters` 或
+`input_schema` 会保留，配置落盘后立即重新注册工具。
+
+**参数：**
+
+| 名称 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `name` | string | 是 | 已存在的工具名（不可修改） |
+| `description` | string | 是 | 工具描述 |
+| `datasource` | string | 是 | 目标数据源（必须存在） |
+| `database` | string | 否 | 目标数据库 |
+| `template` | string | 是 | SQL 模板（使用 `:param` 占位符） |
+| `input_schema` | object | 是 | 描述入参的 JSON Schema 对象 |
+
+---
+
 ### register_datasource
 
 校验、注册并持久化数据源。配置文件原子写入、权限 `0600`；校验错误返回前会脱敏。
@@ -223,6 +243,24 @@ bridge 提交密码，凭据不经过模型。REST 管理端点执行同样的�
 | `connection` | object | 是 | 连接详情（`host`、`port`、`username`、`password`、`default_database`、`path`） |
 | `description` | string | 否 | 描述 |
 | `options` | object | 否 | 额外选项（连接池、超时等） |
+
+---
+
+### update_datasource
+
+原地更新已有数据源。名称不可修改；密码为空或 `***` 时保留原密码，敏感
+option 回传 `***` 时与已存值合并。仅当类型、连接或 options 变化时才重新做
+连通性校验。
+
+**参数：**
+
+| 名称 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `name` | string | 是 | 已存在的数据源名（不可修改） |
+| `type` | string | 是 | 数据库类型 |
+| `connection` | object | 是 | 连接详情（`host`、`port`、`username`、`password`、`default_database`、`path`） |
+| `description` | string | 否 | 描述 |
+| `options` | object | 否 | 额外选项；省略时保留已存值 |
 
 ---
 
@@ -254,7 +292,7 @@ option 值以 `***` 返回。
 
 ## 动态工具
 
-通过 `register_tool`（API 或 MCP）注册的工具立即可用。动态工具出现在 `tools/list` 中，调用方式与内置工具一致。管理工具（`register_*`、`unregister_*`、`list_*_admin`）例外：始终仅 App 可用且需要管理员。
+通过 `register_tool`（API 或 MCP）注册的工具立即可用。动态工具出现在 `tools/list` 中，调用方式与内置工具一致。管理工具（`register_*`、`update_*`、`unregister_*`、`list_*_admin`）例外：始终仅 App 可用且需要管理员。
 
 示例 -- 注册并调用自定义工具：
 

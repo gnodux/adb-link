@@ -237,6 +237,199 @@ func TestAdminService_ToolLifecycle(t *testing.T) {
 	}
 }
 
+func TestAdminService_UpdateDatasource(t *testing.T) {
+	adminSvc, cfgSvc, dir, adminCtx, viewerCtx := newTestAdminService(t)
+	seed := sqliteConfig(t, "shop")
+	if _, err := adminSvc.RegisterDatasource(adminCtx, seed); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	if _, err := adminSvc.UpdateDatasource(viewerCtx, seed); apperr.As(err) == nil || apperr.As(err).Status != 403 {
+		t.Fatalf("viewer update: got %v, want 403", err)
+	}
+	missing := *seed
+	missing.Name = "missing"
+	if _, err := adminSvc.UpdateDatasource(adminCtx, &missing); apperr.As(err) == nil || apperr.As(err).Status != 404 {
+		t.Fatalf("missing update: got %v, want 404", err)
+	}
+
+	updated := *seed
+	updated.Description = "updated description"
+	path, err := adminSvc.UpdateDatasource(adminCtx, &updated)
+	if err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if !strings.HasPrefix(path, dir) {
+		t.Errorf("path %q not under config dir", path)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("file perm = %o, want 600", perm)
+	}
+	stored, err := cfgSvc.GetDatasource("shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Description != "updated description" {
+		t.Errorf("description = %q", stored.Description)
+	}
+}
+
+func TestAdminService_UpdateDatasourceMergesSecrets(t *testing.T) {
+	adminSvc, cfgSvc, _, adminCtx, _ := newTestAdminService(t)
+	seed := &models.DatasourceConfig{
+		Name: "secure",
+		Type: models.DatabaseTypeMySQL,
+		Connection: models.ConnectionConfig{
+			Host:     "db.local",
+			Port:     3306,
+			Username: "u",
+			Password: "hunter2",
+		},
+		Options: map[string]any{
+			"api_key":   "abc",
+			"pool_size": 5,
+			"nested": map[string]any{
+				"token": "t0ken",
+				"keep":  1,
+			},
+		},
+	}
+	cfgSvc.RegisterDatasource(seed)
+
+	for _, password := range []string{"", "***"} {
+		incoming := *seed
+		incoming.Connection.Password = password
+		incoming.Options = map[string]any{
+			"api_key":   "***",
+			"pool_size": 5,
+			"nested": map[string]any{
+				"token": "***",
+				"keep":  1,
+			},
+		}
+		if _, err := adminSvc.UpdateDatasource(adminCtx, &incoming); err != nil {
+			t.Fatalf("update with password %q: %v", password, err)
+		}
+		stored, _ := cfgSvc.GetDatasource("secure")
+		if stored.Connection.Password != "hunter2" {
+			t.Errorf("password after %q update = %q", password, stored.Connection.Password)
+		}
+		if stored.Options["api_key"] != "abc" {
+			t.Errorf("api_key after %q update = %v", password, stored.Options["api_key"])
+		}
+		nested, _ := stored.Options["nested"].(map[string]any)
+		if nested["token"] != "t0ken" {
+			t.Errorf("nested token after %q update = %v", password, nested["token"])
+		}
+		if seed.Options["api_key"] != "abc" || seed.Connection.Password != "hunter2" {
+			t.Error("update mutated the caller's config")
+		}
+	}
+}
+
+func TestAdminService_UpdateDatasourceValidation(t *testing.T) {
+	adminSvc, cfgSvc, dir, adminCtx, _ := newTestAdminService(t)
+	seed := &models.DatasourceConfig{
+		Name: "unreachable",
+		Type: models.DatabaseTypeMySQL,
+		Connection: models.ConnectionConfig{
+			Host:     "127.0.0.1",
+			Port:     1,
+			Username: "u",
+			Password: "s3cr3t-pass",
+		},
+		Options: map[string]any{"connect_timeout": 0.1},
+	}
+	cfgSvc.RegisterDatasource(seed)
+
+	incoming := *seed
+	incoming.Connection.Host = "127.0.0.2"
+	_, err := adminSvc.UpdateDatasource(adminCtx, &incoming)
+	if ae := apperr.As(err); ae == nil || ae.Status != 400 {
+		t.Fatalf("host change: got %v, want 400", err)
+	}
+	if strings.Contains(err.Error(), "s3cr3t-pass") {
+		t.Error("error leaks the password")
+	}
+	stored, _ := cfgSvc.GetDatasource("unreachable")
+	if stored.Connection.Host != "127.0.0.1" {
+		t.Errorf("failed update changed the snapshot host to %q", stored.Connection.Host)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "datasource-unreachable.yaml")); !os.IsNotExist(statErr) {
+		t.Error("failed update must not persist a config file")
+	}
+}
+
+func TestAdminService_UpdateTool(t *testing.T) {
+	adminSvc, cfgSvc, _, adminCtx, viewerCtx := newTestAdminService(t)
+	if _, err := adminSvc.RegisterDatasource(adminCtx, sqliteConfig(t, "shop")); err != nil {
+		t.Fatalf("seed datasource: %v", err)
+	}
+	tool := &models.ToolConfig{
+		Name:        "query_orders",
+		Datasource:  "shop",
+		Template:    "SELECT 1",
+		Parameters:  []models.ToolParameter{{Name: "id", Type: "integer"}},
+		InputSchema: json.RawMessage(`{"type":"object","properties":{}}`),
+	}
+	if _, err := adminSvc.RegisterTool(adminCtx, tool); err != nil {
+		t.Fatalf("seed tool: %v", err)
+	}
+
+	if _, err := adminSvc.UpdateTool(viewerCtx, tool); apperr.As(err) == nil || apperr.As(err).Status != 403 {
+		t.Fatalf("viewer update tool: got %v, want 403", err)
+	}
+	missing := *tool
+	missing.Name = "missing"
+	if _, err := adminSvc.UpdateTool(adminCtx, &missing); apperr.As(err) == nil || apperr.As(err).Status != 404 {
+		t.Fatalf("missing tool: got %v, want 404", err)
+	}
+	badSchema := *tool
+	badSchema.InputSchema = json.RawMessage(`"not-an-object"`)
+	if _, err := adminSvc.UpdateTool(adminCtx, &badSchema); apperr.As(err) == nil || apperr.As(err).Status != 400 {
+		t.Fatalf("bad schema: got %v, want 400", err)
+	}
+	orphan := *tool
+	orphan.Datasource = "nope"
+	if _, err := adminSvc.UpdateTool(adminCtx, &orphan); apperr.As(err) == nil || apperr.As(err).Status != 404 {
+		t.Fatalf("orphan tool: got %v, want 404", err)
+	}
+
+	updated := *tool
+	updated.Description = "updated"
+	updated.Template = "SELECT 2"
+	updated.Parameters = nil
+	updated.InputSchema = nil
+	path, err := adminSvc.UpdateTool(adminCtx, &updated)
+	if err != nil {
+		t.Fatalf("update tool: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+	info, _ := os.Stat(path)
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("tool file perm = %o, want 600", perm)
+	}
+	stored, err := cfgSvc.GetTool("query_orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Description != "updated" || stored.Template != "SELECT 2" {
+		t.Errorf("tool not updated: %+v", stored)
+	}
+	if len(stored.Parameters) != 1 || stored.Parameters[0].Name != "id" {
+		t.Errorf("legacy parameters not preserved: %+v", stored.Parameters)
+	}
+	if len(stored.InputSchema) == 0 {
+		t.Error("input schema should be preserved when omitted")
+	}
+}
+
 func TestAdminService_ListDatasources_Sanitized(t *testing.T) {
 	adminSvc, cfgSvc, _, adminCtx, viewerCtx := newTestAdminService(t)
 	cfg := &models.DatasourceConfig{

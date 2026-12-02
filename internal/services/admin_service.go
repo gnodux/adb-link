@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"reflect"
 
 	"github.com/gnodux/adb-link/internal/apperr"
 	"github.com/gnodux/adb-link/internal/config"
@@ -97,8 +98,76 @@ func (a *AdminService) RegisterDatasource(ctx context.Context, cfg *models.Datas
 	return filePath, nil
 }
 
-// UnregisterDatasource removes the persisted file, the in-memory config and
-// any cached connections.
+// UpdateDatasource edits an existing datasource. The name is the primary key
+// and cannot change; omitted secrets are carried over from the stored config.
+func (a *AdminService) UpdateDatasource(ctx context.Context, cfg *models.DatasourceConfig) (string, error) {
+	if err := a.RequireAdmin(ctx); err != nil {
+		return "", err
+	}
+	if err := validateDatasourceShape(cfg); err != nil {
+		return "", err
+	}
+	existing, err := a.cfg.GetDatasource(cfg.Name)
+	if err != nil {
+		return "", apperr.NotFound(fmt.Sprintf("datasource %q not found", cfg.Name))
+	}
+	merged := mergeDatasourceSecrets(*existing, *cfg)
+	if datasourceNeedsValidation(*existing, merged) {
+		if err := a.conn.ValidateDatasource(ctx, &merged); err != nil {
+			slog.Error("datasource validation failed", "datasource", merged.Name, "type", merged.Type, "err", err)
+			secrets := append([]string{merged.Connection.Password}, SensitiveOptionValues(merged.Options)...)
+			return "", apperr.BadRequest("connection validation failed: " + RedactSecrets(err, secrets...))
+		}
+	}
+	merged.Kind = "datasource"
+	filePath, err := a.cfg.PersistDatasource(&merged)
+	if err != nil {
+		slog.Error("persist datasource failed", "datasource", merged.Name, "err", err)
+		return "", apperr.Internal("failed to persist datasource config")
+	}
+	a.cfg.RegisterDatasource(&merged)
+	a.conn.Invalidate(merged.Name)
+	AuditLog().Printf("user=%s | action=update_datasource | datasource=%s | type=%s",
+		models.AuthUserNameFromContext(ctx), merged.Name, merged.Type)
+	return filePath, nil
+}
+
+// UpdateTool edits an existing query tool. Kind, Enable and unsubmitted legacy
+// parameters/schema are preserved from the stored config.
+func (a *AdminService) UpdateTool(ctx context.Context, tool *models.ToolConfig) (string, error) {
+	if err := a.RequireAdmin(ctx); err != nil {
+		return "", err
+	}
+	if err := validateToolShape(tool); err != nil {
+		return "", err
+	}
+	existing, err := a.cfg.GetTool(tool.Name)
+	if err != nil {
+		return "", apperr.NotFound(fmt.Sprintf("tool %q not found", tool.Name))
+	}
+	merged := *tool
+	merged.Kind = "tool"
+	merged.Enable = existing.Enable
+	if len(merged.Parameters) == 0 {
+		merged.Parameters = existing.Parameters
+	}
+	if len(merged.InputSchema) == 0 {
+		merged.InputSchema = existing.InputSchema
+	}
+	if _, err := a.cfg.GetDatasource(merged.Datasource); err != nil {
+		return "", apperr.NotFound(fmt.Sprintf("datasource %q not found", merged.Datasource))
+	}
+	filePath, err := a.cfg.PersistTool(&merged)
+	if err != nil {
+		slog.Error("persist tool failed", "tool", merged.Name, "err", err)
+		return "", apperr.Internal("failed to persist tool config")
+	}
+	a.cfg.RegisterTool(&merged)
+	AuditLog().Printf("user=%s | action=update_tool | tool=%s | datasource=%s",
+		models.AuthUserNameFromContext(ctx), merged.Name, merged.Datasource)
+	return filePath, nil
+}
+
 func (a *AdminService) UnregisterDatasource(ctx context.Context, name string) error {
 	if err := a.RequireAdmin(ctx); err != nil {
 		return err
@@ -179,4 +248,142 @@ func (a *AdminService) UnregisterTool(ctx context.Context, name string) error {
 	AuditLog().Printf("user=%s | action=unregister_tool | tool=%s",
 		models.AuthUserNameFromContext(ctx), name)
 	return nil
+}
+
+func validateDatasourceShape(cfg *models.DatasourceConfig) error {
+	if cfg == nil {
+		return apperr.BadRequest("datasource config is required")
+	}
+	if err := config.ValidateResourceName(cfg.Name); err != nil {
+		return apperr.BadRequest(err.Error())
+	}
+	if cfg.Type == "" {
+		return apperr.BadRequest("type is required")
+	}
+	if cfg.Type != models.DatabaseTypeSQLite && cfg.Connection.Host == "" && cfg.Connection.Path == "" {
+		return apperr.BadRequest("connection.host or connection.path is required")
+	}
+	return nil
+}
+
+func validateToolShape(tool *models.ToolConfig) error {
+	if tool == nil {
+		return apperr.BadRequest("tool config is required")
+	}
+	if err := config.ValidateResourceName(tool.Name); err != nil {
+		return apperr.BadRequest(err.Error())
+	}
+	if tool.Datasource == "" {
+		return apperr.BadRequest("datasource is required")
+	}
+	if len(tool.InputSchema) > 0 {
+		var schema map[string]any
+		if err := json.Unmarshal(tool.InputSchema, &schema); err != nil || schema == nil {
+			return apperr.BadRequest("input_schema must be a JSON object")
+		}
+	}
+	return nil
+}
+
+// mergeDatasourceSecrets returns a copy of incoming that keeps stored secrets
+// when the client echoed the masked password or omitted options. Neither input
+// is mutated.
+func mergeDatasourceSecrets(existing, incoming models.DatasourceConfig) models.DatasourceConfig {
+	out := incoming
+	out.Shadow = existing.Shadow
+	out.Enable = existing.Enable
+	out.Kind = existing.Kind
+	if out.Kind == "" {
+		out.Kind = "datasource"
+	}
+	if out.Connection.Password == "" || out.Connection.Password == "***" {
+		out.Connection.Password = existing.Connection.Password
+	}
+	if incoming.Options == nil {
+		out.Options = cloneOptionMap(existing.Options)
+	} else {
+		out.Options = mergeOptionMaps(existing.Options, incoming.Options)
+	}
+	return out
+}
+
+func datasourceNeedsValidation(existing, merged models.DatasourceConfig) bool {
+	return existing.Type != merged.Type ||
+		!reflect.DeepEqual(existing.Connection, merged.Connection) ||
+		!reflect.DeepEqual(existing.Options, merged.Options)
+}
+
+func cloneOptionMap(in map[string]any) map[string]any {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = cloneOptionValue(v)
+	}
+	return out
+}
+
+func cloneOptionValue(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		return cloneOptionMap(val)
+	case map[string]string:
+		out := make(map[string]string, len(val))
+		for k, item := range val {
+			out[k] = item
+		}
+		return out
+	case []any:
+		out := make([]any, len(val))
+		for i, item := range val {
+			out[i] = cloneOptionValue(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+// mergeOptionMaps recursively overlays incoming onto existing. Sensitive keys
+// whose value is the mask "***" keep the stored value; other keys are replaced.
+func mergeOptionMaps(existing, incoming map[string]any) map[string]any {
+	out := cloneOptionMap(existing)
+	if out == nil {
+		out = map[string]any{}
+	}
+	for k, v := range incoming {
+		if sensitiveOptionKeyRE.MatchString(k) && v == "***" {
+			if _, ok := out[k]; ok {
+				continue
+			}
+		}
+		switch val := v.(type) {
+		case map[string]any:
+			oldMap, _ := out[k].(map[string]any)
+			out[k] = mergeOptionMaps(oldMap, val)
+		case map[string]string:
+			oldMap, _ := out[k].(map[string]string)
+			out[k] = mergeStringOptionMap(oldMap, val)
+		default:
+			out[k] = cloneOptionValue(v)
+		}
+	}
+	return out
+}
+
+func mergeStringOptionMap(existing, incoming map[string]string) map[string]string {
+	out := make(map[string]string, len(existing)+len(incoming))
+	for k, v := range existing {
+		out[k] = v
+	}
+	for k, v := range incoming {
+		if sensitiveOptionKeyRE.MatchString(k) && v == "***" {
+			if _, ok := out[k]; ok {
+				continue
+			}
+		}
+		out[k] = v
+	}
+	return out
 }

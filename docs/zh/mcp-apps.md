@@ -9,18 +9,18 @@ Apps 的宿主会在对应工具返回结果时内联渲染；查询类 App 保�
 | `ui://adb-link/datasources.html` | `list_datasources` | 数据源卡片：类型徽标、`server_info`（版本、sql_mode、时区、扩展）、搜索过滤 |
 | `ui://adb-link/query-result.html` | `execute_query` | 分页结果表格、列类型、截断提示、“加载更多” |
 | `ui://adb-link/explain-plan.html` | `explain_query` | 执行计划树 + 风险高亮（MySQL、PostgreSQL、SQLite、ClickHouse、TiDB、MSSQL） |
-| `ui://adb-link/admin.html` | `open_datasource_admin` | 管理控制台：数据源/工具列表、创建与删除表单、凭据经 bridge 直接提交 |
+| `ui://adb-link/admin.html` | `open_datasource_admin` | 管理控制台：数据源/工具双 Tab、卡片网格、新增/编辑弹窗、凭据经 bridge 直接提交 |
 
 ## 管理控制台
 
-管理工具（`register_datasource`、`unregister_datasource`、`register_tool`、
-`unregister_tool`、`list_datasources_admin`、`list_tools_admin`）带
-`_meta.ui.visibility: ["app"]` 与 `AdminOnly`。服务端对非管理员隐藏
-`tools/list` 条目、不写入 initialize instructions，并拒绝其 `tools/call`
-（`forbidden: admin privileges required`）。管理员能在 `tools/list` 看到它们
-（`cacheScope: private`），以便符合规范的宿主转发 App 的 bridge 调用；忽略
-`visibility` 的宿主仍会在管理员会话里暴露工具名。建议管理操作使用独立的管理员
-key，不要挂在面向模型的会话上。
+管理工具（`register_datasource`、`update_datasource`、`unregister_datasource`、
+`register_tool`、`update_tool`、`unregister_tool`、`list_datasources_admin`、
+`list_tools_admin`）带 `_meta.ui.visibility: ["app"]` 与 `AdminOnly`。服务端对
+非管理员隐藏 `tools/list` 条目、不写入 initialize instructions，并拒绝其
+`tools/call`（`forbidden: admin privileges required`）。管理员能在 `tools/list`
+看到它们（`cacheScope: private`），以便符合规范的宿主转发 App 的 bridge 调用；
+忽略 `visibility` 的宿主仍会在管理员会话里暴露工具名。建议管理操作使用独立的
+管理员 key，不要挂在面向模型的会话上。
 
 流程：管理员调用 `open_datasource_admin` → 宿主渲染 `admin.html` → 页面调用
 `list_datasources_admin` / `list_tools_admin`，表单经 `McpApp.callTool` 提交。

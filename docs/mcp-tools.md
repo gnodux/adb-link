@@ -25,13 +25,15 @@ List all available datasources.
 
 **Response:**
 ```json
-[
-  {
-    "name": "my-postgres",
-    "type": "postgresql",
-    "description": "Production PostgreSQL"
-  }
-]
+{
+  "datasources": [
+    {
+      "name": "my-postgres",
+      "type": "postgresql",
+      "description": "Production PostgreSQL"
+    }
+  ]
+}
 ```
 
 ---
@@ -229,6 +231,25 @@ Remove a dynamic tool.
 
 ---
 
+### update_tool
+
+Update an existing dynamic tool in place. The name is immutable. Omitted
+legacy `parameters` or `input_schema` values are preserved; the tool is
+re-registered immediately after the config is persisted.
+
+**Arguments:**
+
+| Name | Type | Required | Description |
+|------|------|----------|-------------|
+| `name` | string | Yes | Existing tool name (cannot be changed) |
+| `description` | string | Yes | Tool description |
+| `datasource` | string | Yes | Target datasource (must exist) |
+| `database` | string | No | Target database |
+| `template` | string | Yes | SQL/DSL template with `:param` placeholders |
+| `input_schema` | object | Yes | JSON Schema object describing the input |
+
+---
+
 ### register_datasource
 
 Validate, register, and persist a datasource. The config file is written
@@ -244,6 +265,25 @@ they are returned.
 | `connection` | object | Yes | Connection details (`host`, `port`, `username`, `password`, `default_database`, `path`) |
 | `description` | string | No | Description |
 | `options` | object | No | Extra options (pool size, timeouts, ...) |
+
+---
+
+### update_datasource
+
+Update an existing datasource in place. The name is immutable. A blank or
+`***` password keeps the stored password; sensitive option values sent back as
+`***` are merged with the stored values. Connectivity is re-validated only when
+the type, connection, or options change.
+
+**Arguments:**
+
+| Name | Type | Required | Description |
+|------|------|----------|-------------|
+| `name` | string | Yes | Existing datasource name (cannot be changed) |
+| `type` | string | Yes | Database type |
+| `connection` | object | Yes | Connection details (`host`, `port`, `username`, `password`, `default_database`, `path`) |
+| `description` | string | No | Description |
+| `options` | object | No | Extra options; omitted keeps stored options |
 
 ---
 
@@ -277,7 +317,7 @@ reference. Non-admins get `forbidden` both in `tools/list` and `tools/call`.
 
 ## Dynamic Tools
 
-Any tool registered via `register_tool` (API or MCP) becomes immediately available as a new MCP tool. Dynamic tools appear in `tools/list` and can be called like built-in tools. Management tools (`register_*`, `unregister_*`, `list_*_admin`) are the exception: they stay app-only and admin-gated.
+Any tool registered via `register_tool` (API or MCP) becomes immediately available as a new MCP tool. Dynamic tools appear in `tools/list` and can be called like built-in tools. Management tools (`register_*`, `update_*`, `unregister_*`, `list_*_admin`) are the exception: they stay app-only and admin-gated.
 
 Example -- register and call a custom tool:
 

@@ -162,6 +162,9 @@ func TestAdminGuard_AdminSeesAndCalls(t *testing.T) {
 	if call.StructuredContent != nil {
 		t.Error("visibility-only tool must not emit structuredContent")
 	}
+	if _, hasUI := call.Meta["ui"]; hasUI {
+		t.Errorf("visibility-only tool must not emit ui meta: %#v", call.Meta)
+	}
 
 	open, err := session.CallTool(context.Background(), toolCall("open_tool"))
 	if err != nil {
@@ -229,12 +232,77 @@ func TestPreviewHost_HasAdminMocks(t *testing.T) {
 		"list_datasources_admin",
 		"list_tools_admin",
 		"register_datasource",
+		"update_datasource",
 		"unregister_datasource",
 		"register_tool",
+		"update_tool",
 		"unregister_tool",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("preview host missing %q", want)
+		}
+	}
+}
+
+func TestUpdateTools_AdminVisibility(t *testing.T) {
+	dir := t.TempDir()
+	c := services.NewContainer(&config.Settings{ConfigDir: dir, LogDir: dir, AsyncQueryTTL: 3600})
+
+	adminSrv := NewServer("adb-link", "1.0.0")
+	adminSrv.SetAdminChecker(func(string) bool { return true })
+	RegisterCoreTools(adminSrv, c)
+	adminSession := connectTestClient(t, adminSrv)
+	adminList, err := adminSession.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("admin list: %v", err)
+	}
+	names := make(map[string]bool)
+	for _, tool := range adminList.Tools {
+		names[tool.Name] = true
+	}
+	for _, want := range []string{"update_datasource", "update_tool"} {
+		if !names[want] {
+			t.Errorf("admin is missing %s", want)
+		}
+	}
+	call, err := adminSession.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name: "update_tool",
+		Arguments: map[string]any{
+			"name": "missing", "description": "", "datasource": "missing",
+			"template": "SELECT 1", "input_schema": map[string]any{"type": "object"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("admin update call: %v", err)
+	}
+	if strings.Contains(textOf(call), "forbidden") {
+		t.Errorf("admin update tool should be callable, got %s", textOf(call))
+	}
+
+	viewerSrv := NewServer("adb-link", "1.0.0")
+	viewerSrv.SetAdminChecker(func(string) bool { return false })
+	RegisterCoreTools(viewerSrv, c)
+	viewerSession := connectTestClient(t, viewerSrv)
+	viewerList, err := viewerSession.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("viewer list: %v", err)
+	}
+	for _, tool := range viewerList.Tools {
+		if tool.Name == "update_datasource" || tool.Name == "update_tool" {
+			t.Errorf("non-admin sees %s", tool.Name)
+		}
+	}
+	forbidden, err := viewerSession.CallTool(context.Background(), toolCall("update_datasource"))
+	if err != nil {
+		t.Fatalf("viewer update call: %v", err)
+	}
+	if !forbidden.IsError || !strings.Contains(textOf(forbidden), "forbidden") {
+		t.Errorf("viewer update should be forbidden: %+v", forbidden)
+	}
+
+	for _, tool := range adminSrv.ToolSnapshot() {
+		if tool.Name == "update_datasource" || tool.Name == "update_tool" {
+			t.Errorf("model snapshot must exclude %s", tool.Name)
 		}
 	}
 }

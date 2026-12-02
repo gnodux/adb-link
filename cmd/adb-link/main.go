@@ -20,7 +20,7 @@ import (
 	"github.com/gnodux/adb-link/internal/services"
 )
 
-const version = "1.0.19"
+const version = "1.0.23"
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "Usage: adb-link <command>")
